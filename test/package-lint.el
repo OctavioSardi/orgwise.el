@@ -1,0 +1,30 @@
+;;; package-lint.el --- Install package-lint if needed and lint Orgwise -*- lexical-binding: t; -*-
+
+(require 'package)
+(setq package-user-dir (expand-file-name ".elpa" default-directory))
+(setq package-archives '(("gnu" . "https://elpa.gnu.org/packages/")
+                         ("melpa" . "https://melpa.org/packages/")))
+(package-initialize)
+(unless (package-installed-p 'package-lint)
+  (package-refresh-contents)
+  (package-install 'package-lint))
+(require 'package-lint)
+(setq package-lint-batch-fail-on-warnings t)
+(let ((success t)
+      (main (expand-file-name "orgwise.el" default-directory)))
+  (dolist (file command-line-args-left)
+    (with-temp-buffer
+      (insert-file-contents (expand-file-name file) t)
+      (emacs-lisp-mode)
+      (hack-local-variables)
+      (let* ((package-lint-main-file
+              (unless (file-equal-p (buffer-file-name) main)
+                main))
+             (result (package-lint-buffer)))
+        (dolist (err result)
+          (when (memq (nth 2 err) '(error warning))
+            (setq success nil)
+            (message "%s:%d:%d: %s: %s"
+                     (file-name-nondirectory file)
+                     (nth 0 err) (nth 1 err) (nth 2 err) (nth 3 err)))))))
+  (kill-emacs (if success 0 1)))

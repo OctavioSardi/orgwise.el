@@ -1,0 +1,35 @@
+:PROPERTIES:
+:ROAM_REFS: https://www.gnu.org/software/emacs/
+:END:
+#+title: GNU Emacs
+#+filetags: :reader:emacs:
+#+source: https://www.gnu.org/software/emacs/
+#+author: GNU
+
+* GNU Emacs
+:PROPERTIES:
+:URL: https://www.gnu.org/software/emacs/
+:AUTHOR: GNU Project
+:SITE: gnu.org
+:END:
+
+GNU Emacs is an [[hl:green][extensible, customizable]][fn:: the core idea], free
+software text editor.
+
+It runs on [[hl:yellow][a wide variety of operating systems]].
+
+A legacy mark stays a colour: [[hl:red][red still indexes]].
+
+An alias a clipper label might leave behind: [[hl:idea][labels resolve to colours]].
+
+** Why it lasts
+
+People keep it because it is [[hl:aqua][self-documenting]] and
+[[hl:purple][a working environment]][fn:: not only an editor].
+
+* Another article
+:PROPERTIES:
+:URL: https://example.com/notes
+:END:
+
+Separate source [[hl:orange][with its own URL]][fn:: not the Emacs page].

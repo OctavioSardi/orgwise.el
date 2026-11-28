@@ -1,0 +1,17 @@
+{
+  "title": "JSON Export",
+  "author": "Export Plugin",
+  "highlights": [
+    {
+      "text": "A JSON highlight.",
+      "note": "from json",
+      "color": "blue",
+      "chapter": "One",
+      "page": 4
+    },
+    {
+      "text": "Second JSON highlight.",
+      "colour": "gray"
+    }
+  ]
+}

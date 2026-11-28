@@ -1,0 +1,48 @@
+==========
+GNU Emacs Manual (Stallman, Richard)
+- Your Highlight on page 12 | Location 245-248 | Added on Thursday, January 2, 2020 9:15:00 AM
+
+Emacs is the extensible, customizable, self-documenting display editor.
+==========
+GNU Emacs Manual (Stallman, Richard)
+- Your Note on page 12 | Location 245 | Added on Thursday, January 2, 2020 9:16:00 AM
+
+This is the one-sentence definition.
+==========
+GNU Emacs Manual (Stallman, Richard)
+- Your Bookmark on page 40 | Location 900 | Added on Friday, January 3, 2020 8:00:00 AM
+
+==========
+GNU Emacs Manual (Stallman, Richard)
+- Your Note on page 99 | Location 3000 | Added on Thursday, January 2, 2020 10:00:00 AM
+
+A margin note with no highlight nearby.
+==========
+El nombre de la rosa (Eco, Umberto)
+- Tu subrayado en la página 42 | posición 1024-1028 | Añadido el sábado, 28 de noviembre de 2026 18:02:11
+
+La risa es la convulsión de la razón.
+==========
+El nombre de la rosa (Eco, Umberto)
+- Tu nota en la página 42 | posición 1024 | Añadido el sábado, 28 de noviembre de 2026 18:03:40
+
+Recordar junto al pasaje de la risa.
+==========
+El nombre de la rosa (Eco, Umberto)
+- Tu marcador en la página 10 | posición 80 | Añadido el sábado, 28 de noviembre de 2026 18:04:00
+
+==========
+El nombre de la rosa (Eco, Umberto)
+- Tu subrayado en la página 42 | posición 1024-1028 | Añadido el sábado, 28 de noviembre de 2026 18:02:11
+
+La risa es la convulsión de la razón.
+==========
+Der Prozess (Kafka, Franz)
+- Ihre Markierung auf Seite 3 | bei Position 100-110 | Hinzugefügt am Montag, 1. März 2021 11:00:00
+
+Jemand musste Josef K. verleumdet haben.
+==========
+A Book Without an Author
+- Your Highlight at location 10-12 | Added on Monday, March 1, 2021 11:00:00 PM
+
+A highlight that has no page number.
