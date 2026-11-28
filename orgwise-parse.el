@@ -329,9 +329,10 @@ highlight in that heading, in buffer order."
       (when (and ids
                  (= (length ids) (length hls))
                  (= (length ids) (length (delete-dups (copy-sequence ids)))))
-        (cl-mapcar (lambda (hl id)
-                     (plist-put hl :preferred-id id))
-                   hls ids))))
+        (let ((rest ids))
+          (dolist (hl hls)
+            (plist-put hl :preferred-id (car rest))
+            (setq rest (cdr rest)))))))
   highlights)
 
 (defun orgwise--group-by-heading (highlights)

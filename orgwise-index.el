@@ -399,16 +399,18 @@ Return non-nil when the buffer text changed."
 (defun orgwise--refresh-positions (parsed again)
   "Copy positions from a reparse AGAIN onto the stored ids in PARSED."
   (when (= (length again) (length parsed))
-    (cl-mapcar
-     (lambda (old new)
-       (let* ((id (plist-get old :id))
-              (rec (gethash id orgwise--highlights)))
-         (when rec
-           (setq rec (plist-put rec :pos (plist-get new :beg)))
-           (setq rec (plist-put rec :line (plist-get new :line)))
-           (setq rec (plist-put rec :context (plist-get new :context)))
-           (puthash id rec orgwise--highlights))))
-     parsed again)))
+    (while (and parsed again)
+      (let* ((old (car parsed))
+             (new (car again))
+             (id (plist-get old :id))
+             (rec (gethash id orgwise--highlights)))
+        (when rec
+          (setq rec (plist-put rec :pos (plist-get new :beg)))
+          (setq rec (plist-put rec :line (plist-get new :line)))
+          (setq rec (plist-put rec :context (plist-get new :context)))
+          (puthash id rec orgwise--highlights)))
+      (setq parsed (cdr parsed)
+            again (cdr again)))))
 
 (defun orgwise--file-fresh-p (file hash)
   "Return non-nil when FILE's cached text hash equals HASH."
