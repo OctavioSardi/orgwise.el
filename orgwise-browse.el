@@ -149,14 +149,19 @@ filter the list.  \\[orgwise-browse-clear-filters] clears filters.
   (interactive)
   (orgwise-open (orgwise-browse--id)))
 
+(declare-function orgwise-edit-note "orgwise-author" (&optional id on-save))
+
 (defun orgwise-browse-edit-note ()
-  "Edit the note of the highlight at point."
+  "Edit the note of the highlight at point using the popup note editor."
   (interactive)
-  (let* ((id (orgwise-browse--id))
-         (hl (orgwise--public id))
-         (note (read-string "Note: " (or (plist-get hl :note) ""))))
-    (orgwise-set-note id (if (string-empty-p (string-trim note)) nil note))
-    (orgwise-browse--refresh)))
+  (let ((id (orgwise-browse--id))
+        (buf (current-buffer)))
+    (orgwise-edit-note
+     id
+     (lambda ()
+       (when (buffer-live-p buf)
+         (with-current-buffer buf
+           (orgwise-browse--refresh)))))))
 
 (defun orgwise-browse-mute ()
   "Mute the highlight at point."

@@ -958,8 +958,9 @@ HL is a stored highlight plist.  Return nil when the text is gone."
 
 (defun orgwise--replace-note (found note)
   "Set the note of link plist FOUND in the current buffer to NOTE.
-NOTE nil or empty removes the note."
-  (let ((note-text (orgwise--note-text note))
+NOTE nil or empty removes the note.  Validates NOTE via
+`orgwise-validate-note'."
+  (let ((note-text (orgwise-validate-note note))
         (nbeg (plist-get found :note-beg))
         (nend (plist-get found :note-end)))
     (if note-text
@@ -1006,8 +1007,9 @@ updated public plist.  The highlight id does not change."
   (let ((hl (gethash id orgwise--highlights)))
     (unless hl (user-error "Unknown highlight: %s" id))
     (when (plist-get hl :missing)
-      (user-error "Highlight is missing from its file"))
-    (let ((file (plist-get hl :file)))
+      (user-error "Cannot edit note of a Missing highlight; re-link it first"))
+    (let ((clean (orgwise-validate-note note))
+          (file (plist-get hl :file)))
       (unless (and file (file-exists-p file))
         (user-error "Source file is missing: %s" file))
       (orgwise--edit-file
@@ -1016,9 +1018,8 @@ updated public plist.  The highlight id does not change."
          (let ((found (orgwise--locate-highlight hl)))
            (unless found
              (user-error "Could not find the highlight text in %s" file))
-           (orgwise--replace-note found note))))
-      (let ((clean (orgwise--note-text note))
-            (copy (copy-sequence hl)))
+           (orgwise--replace-note found clean))))
+      (let ((copy (copy-sequence hl)))
         (setq copy (plist-put copy :note clean))
         (puthash id copy orgwise--highlights))
       (let ((cached (gethash file orgwise--files)))

@@ -414,14 +414,19 @@ Skipped cards are not repeated in this session."
   (interactive)
   (orgwise-open (orgwise-review--current)))
 
+(declare-function orgwise-edit-note "orgwise-author" (&optional id on-save))
+
 (defun orgwise-review-edit-note ()
-  "Edit the note of the highlight on screen."
+  "Edit the note of the highlight on screen using the popup note editor."
   (interactive)
-  (let* ((id (orgwise-review--current))
-         (hl (orgwise--public id))
-         (note (read-string "Note: " (or (plist-get hl :note) ""))))
-    (orgwise-set-note id (if (string-empty-p (string-trim note)) nil note))
-    (orgwise-review--show)))
+  (let ((id (orgwise-review--current))
+        (buf (current-buffer)))
+    (orgwise-edit-note
+     id
+     (lambda ()
+       (when (buffer-live-p buf)
+         (with-current-buffer buf
+           (orgwise-review--show)))))))
 
 (defun orgwise-review-discard ()
   "Mute the highlight on screen and move on.
