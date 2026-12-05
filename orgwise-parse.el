@@ -134,6 +134,43 @@ The returned plist has keys :color, :label and :multiplier."
         canon
       (format "%s (%s)" canon label))))
 
+(defun orgwise--color-candidates ()
+  "Return completion candidates of canonical colours and Colour Roles."
+  (let (candidates)
+    (dolist (col orgwise-colors)
+      (push (orgwise-color-display-label col) candidates)
+      (push col candidates)
+      (let ((label (orgwise-color-role-label col)))
+        (when (and (stringp label) (not (string-empty-p label)))
+          (push label candidates))))
+    (when (boundp 'orgwise-color-roles)
+      (dolist (cell (symbol-value 'orgwise-color-roles))
+        (when (consp cell)
+          (let ((label (orgwise-color-role-label (car cell))))
+            (when (and (stringp label) (not (string-empty-p label)))
+              (push label candidates))))))
+    (when (boundp 'orgwise-color-aliases)
+      (dolist (cell (symbol-value 'orgwise-color-aliases))
+        (when (and (consp cell) (stringp (car cell)))
+          (push (car cell) candidates))))
+    (delete-dups (nreverse candidates))))
+
+(defun orgwise-read-color (&optional prompt default)
+  "Prompt for a highlight colour or Colour Role with PROMPT and DEFAULT.
+Accepts canonical colour names, Colour Role labels, display strings
+such as \"yellow (Passage)\", and colour aliases, returning the
+canonical colour string via `orgwise-resolve-color'."
+  (let* ((def (or default orgwise-default-color))
+         (choice (completing-read
+                  (or prompt (format "Highlight colour (%s): "
+                                     (orgwise-color-display-label def)))
+                  (orgwise--color-candidates)
+                  nil nil nil nil def))
+         (cleaned (if (string-match "\\`\\([^(\n]+?\\)\\s-*([^)]*)\\'" choice)
+                      (match-string 1 choice)
+                    choice)))
+    (orgwise-resolve-color cleaned)))
+
 (defun orgwise-normalize-text (text)
   "Return TEXT folded for identity and fuzzy comparison.
 Downcase, drop Org emphasis characters, and collapse whitespace."

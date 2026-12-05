@@ -63,30 +63,9 @@ another package (such as `org-reader') already registered `hl:'."
 
 ;;; Colour prompting & link helpers
 
-(defvar orgwise-color-aliases)
-
-(defun orgwise--color-candidates ()
-  "Return completion candidates of canonical colours and Colour Roles."
-  (let ((candidates (copy-sequence orgwise-colors)))
-    (when (boundp 'orgwise-color-roles)
-      (dolist (cell (symbol-value 'orgwise-color-roles))
-        (when (and (consp cell) (stringp (cdr cell))
-                   (not (string-empty-p (cdr cell))))
-          (push (downcase (cdr cell)) candidates))))
-    (when (boundp 'orgwise-color-aliases)
-      (dolist (cell orgwise-color-aliases)
-        (when (and (consp cell) (stringp (car cell)))
-          (push (car cell) candidates))))
-    (delete-dups (nreverse candidates))))
-
 (defun orgwise--read-color (&optional prompt default)
   "Prompt for a highlight colour or Colour Role with PROMPT and DEFAULT."
-  (let* ((def (or default orgwise-default-color))
-         (choice (completing-read
-                  (or prompt (format "Highlight colour (%s): " def))
-                  (orgwise--color-candidates)
-                  nil nil nil nil def)))
-    (orgwise-resolve-color choice)))
+  (orgwise-read-color prompt default))
 
 (defun orgwise--hl-link-at-point (&optional pos)
   "Return the `hl:' link plist at POS (default point), or nil.
@@ -179,32 +158,14 @@ split so no highlight crosses a paragraph boundary."
   "Set the colour of highlight ID to COLOR and update its Org source.
 Rejects Missing highlights until they are re-linked.  Return the
 updated public highlight plist."
-  (orgwise--ensure)
-  (let ((hl (gethash id orgwise--highlights)))
-    (unless hl (user-error "Unknown highlight: %s" id))
-    (when (plist-get hl :missing)
-      (user-error "Cannot recolour a Missing highlight; re-link it first"))
-    (let ((file (plist-get hl :file))
-          (col (orgwise-resolve-color color)))
-      (unless (and file (file-exists-p file))
-        (user-error "Source file is missing: %s" file))
-      (orgwise--edit-file
-       file
-       (lambda ()
-         (let ((found (orgwise--locate-highlight hl)))
-           (unless found
-             (user-error "Could not find the highlight text in %s" file))
-           (orgwise--replace-color found col))))
-      (let ((copy (copy-sequence hl)))
-        (setq copy (plist-put copy :color col))
-        (setq copy (plist-put copy :color-raw col))
-        (puthash id copy orgwise--highlights))
-      (let ((cached (gethash file orgwise--files)))
-        (when cached
-          (setq cached (plist-put cached :hash nil))
-          (puthash file cached orgwise--files)))
-      (orgwise--save)
-      (orgwise--public id))))
+  (let ((col (orgwise-resolve-color color)))
+    (orgwise--update-highlight-in-file
+     id
+     "Cannot recolour a Missing highlight; re-link it first"
+     (lambda (found) (orgwise--replace-color found col))
+     (lambda (copy)
+       (setq copy (plist-put copy :color col))
+       (plist-put copy :color-raw col)))))
 
 ;;;###autoload
 (defun orgwise-unhighlight (&optional remove-note)

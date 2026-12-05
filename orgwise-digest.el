@@ -71,10 +71,10 @@ is `unacted', `kept', `sooner', `less', `muted', or `skipped'.")
     (define-key map (kbd "RET") #'orgwise-digest-open)
     (define-key map (kbd "a") #'orgwise-act)
     (define-key map (kbd ".") #'orgwise-act)
-    (define-key map (kbd "]") #'orgwise-digest-next-card)
-    (define-key map (kbd "[") #'orgwise-digest-prev-card)
-    (define-key map (kbd "M-n") #'orgwise-digest-next-card)
-    (define-key map (kbd "M-p") #'orgwise-digest-prev-card)
+    (define-key map (kbd "]") #'orgwise-digest-next-highlight)
+    (define-key map (kbd "[") #'orgwise-digest-prev-highlight)
+    (define-key map (kbd "M-n") #'orgwise-digest-next-highlight)
+    (define-key map (kbd "M-p") #'orgwise-digest-prev-highlight)
     (define-key map (kbd "q") #'quit-window)
     (define-key map (kbd "?") #'describe-mode)
     map)
@@ -102,12 +102,12 @@ The same keys are bound in Evil's normal state when Evil is loaded.")
  (kbd "RET") #'orgwise-digest-open
  "a" #'orgwise-act
  "." #'orgwise-act
- "]" #'orgwise-digest-next-card
- "[" #'orgwise-digest-prev-card
- (kbd "C-n") #'orgwise-digest-next-card
- (kbd "C-p") #'orgwise-digest-prev-card
- (kbd "M-n") #'orgwise-digest-next-card
- (kbd "M-p") #'orgwise-digest-prev-card
+ "]" #'orgwise-digest-next-highlight
+ "[" #'orgwise-digest-prev-highlight
+ (kbd "C-n") #'orgwise-digest-next-highlight
+ (kbd "C-p") #'orgwise-digest-prev-highlight
+ (kbd "M-n") #'orgwise-digest-next-highlight
+ (kbd "M-p") #'orgwise-digest-prev-highlight
  "q" #'quit-window
  "?" #'describe-mode)
 
@@ -132,7 +132,7 @@ grades or advances any unacted highlight's Schedule."
 (unless (eq (keymap-parent orgwise-digest-mode-map) special-mode-map)
   (set-keymap-parent orgwise-digest-mode-map special-mode-map))
 
-(defun orgwise-digest--card-state (id)
+(defun orgwise-digest--highlight-state (id)
   "Return the state plist for highlight ID in the current digest."
   (or (and orgwise-digest--states (gethash id orgwise-digest--states))
       '(:status unacted :label nil)))
@@ -141,15 +141,15 @@ grades or advances any unacted highlight's Schedule."
   "Return the ordered list of unacted highlight ids in this digest."
   (cl-remove-if-not
    (lambda (id)
-     (eq (plist-get (orgwise-digest--card-state id) :status) 'unacted))
+     (eq (plist-get (orgwise-digest--highlight-state id) :status) 'unacted))
    orgwise-digest--ids))
 
-(defun orgwise-digest--insert-card (hl index total)
+(defun orgwise-digest--insert-highlight (hl index total)
   "Insert digest card for public plist HL at 1-based INDEX of TOTAL."
   (let* ((id (plist-get hl :id))
          (color (or (plist-get hl :color) "yellow"))
          (color-label (orgwise-color-display-label color))
-         (state (orgwise-digest--card-state id))
+         (state (orgwise-digest--highlight-state id))
          (status (plist-get state :status))
          (badge (plist-get state :label))
          (expanded (and orgwise-digest--expanded
@@ -243,7 +243,7 @@ When TARGET-ID is non-nil, place point on that card's start."
           (when (equal id prev-id)
             (setq target-pos (point)))
           (when-let ((hl (orgwise--public id)))
-            (orgwise-digest--insert-card hl idx total)))))
+            (orgwise-digest--insert-highlight hl idx total)))))
     (goto-char (or target-pos
                    (next-single-property-change (point-min) 'orgwise-digest-id)
                    (point-min)))))
@@ -260,13 +260,13 @@ When TARGET-ID is non-nil, place point on that card's start."
   (let* ((tail (cdr (member id orgwise-digest--ids)))
          (after (cl-find-if
                  (lambda (cand)
-                   (eq (plist-get (orgwise-digest--card-state cand) :status)
+                   (eq (plist-get (orgwise-digest--highlight-state cand) :status)
                        'unacted))
                  tail))
          (any (or after (car (orgwise-digest--unacted-ids)))))
     (or any id)))
 
-(defun orgwise-digest-next-card ()
+(defun orgwise-digest-next-highlight ()
   "Move point to the next highlight card in the digest."
   (interactive)
   (let* ((cur (get-text-property (point) 'orgwise-digest-id))
@@ -283,7 +283,7 @@ When TARGET-ID is non-nil, place point on that card's start."
         (goto-char pos)
       (message "Orgwise: last card"))))
 
-(defun orgwise-digest-prev-card ()
+(defun orgwise-digest-prev-highlight ()
   "Move point to the previous highlight card in the digest."
   (interactive)
   (let* ((cur (get-text-property (point) 'orgwise-digest-id))
@@ -301,7 +301,10 @@ When TARGET-ID is non-nil, place point on that card's start."
         (let ((card-start (previous-single-property-change
                            (1- prev) 'orgwise-digest-id)))
           (goto-char (or card-start (point-min))))
-      (message "Orgwise: first card"))))
+      (message "Orgwise: first highlight"))))
+
+(defalias 'orgwise-digest-next-card #'orgwise-digest-next-highlight)
+(defalias 'orgwise-digest-prev-card #'orgwise-digest-prev-highlight)
 
 (defun orgwise-digest--push-undo (action prev-states event-ids target-id)
   "Push an undo entry onto `orgwise-digest--undo-stack'.
@@ -317,7 +320,7 @@ event ids to reverse, and TARGET-ID is the card to focus on undo."
 (defun orgwise-digest--grade (grade status verb)
   "Apply GRADE to the highlight at point with STATUS and VERB."
   (let* ((id (orgwise-digest--id-at-point))
-         (prev (copy-sequence (orgwise-digest--card-state id)))
+         (prev (copy-sequence (orgwise-digest--highlight-state id)))
          (hl (orgwise--public id))
          (iv (orgwise--format-interval
               (plist-get (orgwise-preview-interval hl grade) :interval)))
@@ -347,7 +350,7 @@ event ids to reverse, and TARGET-ID is the card to focus on undo."
   "Mute the highlight at point in the digest."
   (interactive)
   (let* ((id (orgwise-digest--id-at-point))
-         (prev (copy-sequence (orgwise-digest--card-state id))))
+         (prev (copy-sequence (orgwise-digest--highlight-state id))))
     (orgwise-mute id)
     (puthash id (list :status 'muted :label "[Muted]") orgwise-digest--states)
     (orgwise-digest--push-undo 'mute (list (cons id prev))
@@ -358,7 +361,7 @@ event ids to reverse, and TARGET-ID is the card to focus on undo."
   "Skip the highlight at point without changing its Schedule."
   (interactive)
   (let* ((id (orgwise-digest--id-at-point))
-         (prev (copy-sequence (orgwise-digest--card-state id))))
+         (prev (copy-sequence (orgwise-digest--highlight-state id))))
     (puthash id (list :status 'skipped :label "[Skipped]") orgwise-digest--states)
     (orgwise-digest--push-undo 'skip (list (cons id prev)) nil id)
     (orgwise-digest--render (orgwise-digest--next-unacted-after id))))
@@ -373,7 +376,7 @@ event ids to reverse, and TARGET-ID is the card to focus on undo."
             (event-ids nil)
             (first-id (car remaining)))
         (dolist (id remaining)
-          (let* ((prev (copy-sequence (orgwise-digest--card-state id)))
+          (let* ((prev (copy-sequence (orgwise-digest--highlight-state id)))
                  (hl (orgwise--public id))
                  (iv (orgwise--format-interval
                       (plist-get (orgwise-preview-interval hl 'good) :interval)))
@@ -439,7 +442,7 @@ event ids to reverse, and TARGET-ID is the card to focus on undo."
   (interactive)
   (let* ((id (orgwise-digest--id-at-point))
          (chosen (or color
-                     (completing-read "Colour: " orgwise-colors nil t))))
+                     (orgwise-read-color "Colour or role: "))))
     (orgwise-set-color id chosen)
     (orgwise-digest--render id)))
 

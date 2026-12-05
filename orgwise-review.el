@@ -671,37 +671,36 @@ or advanced highlights back onto the screen."
     (setq orgwise-review--done (1+ orgwise-review--done))
     (orgwise-review--advance)))
 
-(defun orgwise-review-again ()
-  "Grade the current highlight Again."
-  (interactive)
-  (orgwise-review--grade 'again))
-
-(defun orgwise-review-hard ()
-  "Grade the current highlight Hard."
-  (interactive)
-  (orgwise-review--grade 'hard))
-
-(defun orgwise-review-good ()
-  "Grade the current highlight Good."
+(defun orgwise-review-keep ()
+  "Keep the current highlight on its normal resurfacing cadence."
   (interactive)
   (orgwise-review--grade 'good))
 
-(defun orgwise-review-easy ()
-  "Grade the current highlight Less (maps to SM-2 `easy')."
+(defun orgwise-review-sooner ()
+  "Resurface the current highlight sooner."
+  (interactive)
+  (orgwise-review--grade 'hard))
+
+(defun orgwise-review-less ()
+  "Resurface the current highlight less frequently."
   (interactive)
   (orgwise-review--grade 'easy))
 
-(defalias 'orgwise-review-keep #'orgwise-review-good)
-(defalias 'orgwise-review-sooner #'orgwise-review-hard)
-(defalias 'orgwise-review-less #'orgwise-review-easy)
-(defalias 'orgwise-review-mute #'orgwise-review-discard)
+(defun orgwise-review-again ()
+  "Compatibility command to grade the current highlight Again."
+  (interactive)
+  (orgwise-review--grade 'again))
+
+(defalias 'orgwise-review-good #'orgwise-review-keep)
+(defalias 'orgwise-review-hard #'orgwise-review-sooner)
+(defalias 'orgwise-review-easy #'orgwise-review-less)
 
 (defun orgwise-review-recolor (&optional color)
   "Recolour the highlight on screen to COLOR in its Org source file."
   (interactive)
   (let* ((id (orgwise-review--current))
          (chosen (or color
-                     (completing-read "Colour: " orgwise-colors nil t))))
+                     (orgwise-read-color "Colour or role: "))))
     (orgwise-set-color id chosen)
     (orgwise-review--show)))
 
@@ -732,7 +731,7 @@ Skipped cards are not repeated in this session."
          (with-current-buffer buf
            (orgwise-review--show)))))))
 
-(defun orgwise-review-discard ()
+(defun orgwise-review-mute ()
   "Mute the highlight on screen and move on.
 The Org text stays.  Use `orgwise-unmute' or the browse buffer to
 bring it back."
@@ -741,6 +740,8 @@ bring it back."
     (orgwise-mute id)
     (orgwise-review--push-undo 'mute id (list orgwise--last-event-id) t 0)
     (orgwise-review--advance)))
+
+(defalias 'orgwise-review-discard #'orgwise-review-mute)
 
 (defun orgwise-review-tag ()
   "Edit review tags on the highlight on screen."
@@ -766,7 +767,7 @@ bring it back."
          (unless (string-empty-p choice)
            (list :source choice))))
       ("color"
-       (let ((choice (completing-read "Colour: " orgwise-colors nil t)))
+       (let ((choice (orgwise-read-color "Colour or role: ")))
          (list :color choice)))
       ("tag"
        (let* ((tags (delete-dups
