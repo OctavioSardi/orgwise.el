@@ -450,7 +450,7 @@ The session length follows `orgwise-review-limit' and
 `orgwise-review-new-limit'.  Nothing is changed when the queue
 is empty."
   (interactive)
-  (orgwise--ensure)
+  (orgwise--maybe-sync-before-open)
   (let ((queue (orgwise-review-queue)))
     (if (null queue)
         (message "Orgwise: nothing due")
