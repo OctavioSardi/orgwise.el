@@ -90,7 +90,26 @@ filter the list.  \\[orgwise-browse-clear-filters] clears filters.
   (setq tabulated-list-entries #'orgwise-browse--entries)
   (setq tabulated-list-sort-key '("Due" . nil))
   (setq tabulated-list-padding 1)
-  (tabulated-list-init-header))
+  (tabulated-list-init-header)
+  (orgwise--enter-evil-normal-state))
+
+(orgwise--install-evil-keys
+ 'orgwise-browse-mode orgwise-browse-mode-map
+ (kbd "RET") #'orgwise-browse-open
+ "o" #'orgwise-browse-open
+ "n" #'orgwise-browse-edit-note
+ "d" #'orgwise-browse-mute
+ "u" #'orgwise-browse-unmute
+ "t" #'orgwise-browse-tag
+ "/" #'orgwise-browse-filter-text
+ "c" #'orgwise-browse-filter-color
+ "s" #'orgwise-browse-filter-source
+ "T" #'orgwise-browse-filter-tag
+ "m" #'orgwise-browse-toggle-muted
+ (kbd "DEL") #'orgwise-browse-clear-filters
+ "g" #'revert-buffer
+ "q" #'quit-window
+ "?" #'describe-mode)
 
 (unless (eq (keymap-parent orgwise-browse-mode-map) tabulated-list-mode-map)
   (set-keymap-parent orgwise-browse-mode-map tabulated-list-mode-map)
@@ -266,7 +285,14 @@ KEYFN returns a string or a list of strings."
   (setq-local revert-buffer-function
               (lambda (&rest _)
                 (orgwise--ensure)
-                (orgwise-stats--render))))
+                (orgwise-stats--render)))
+  (orgwise--enter-evil-normal-state))
+
+(orgwise--install-evil-keys
+ 'orgwise-stats-mode orgwise-stats-mode-map
+ "g" #'revert-buffer
+ "q" #'quit-window
+ "?" #'describe-mode)
 
 ;;;###autoload
 (defun orgwise-stats ()
