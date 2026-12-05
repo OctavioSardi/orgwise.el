@@ -1054,18 +1054,18 @@ A buffer already visiting FILE is edited in place and saved when
             (let ((coding-system-for-write 'utf-8-unix))
               (write-region (point-min) (point-max) file nil 'silent))))))))
 
-;;;###autoload
-(defun orgwise-set-note (id note)
-  "Set the note of highlight ID to NOTE and update the Org source.
-NOTE nil or an empty string removes an existing note.  Return the
-updated public plist.  The highlight id does not change."
+(defun orgwise--update-highlight-in-file (id missing-msg edit-fn update-fn)
+  "Update highlight ID in its Org source file and refresh the cache.
+MISSING-MSG is signalled when highlight ID is currently Missing.
+EDIT-FN is called with the located link plist inside the source buffer.
+UPDATE-FN is called with a copy of the stored highlight plist and must
+return the updated plist.  Returns the updated public highlight plist."
   (orgwise--ensure)
   (let ((hl (gethash id orgwise--highlights)))
     (unless hl (user-error "Unknown highlight: %s" id))
     (when (plist-get hl :missing)
-      (user-error "Cannot edit note of a Missing highlight; re-link it first"))
-    (let ((clean (orgwise-validate-note note))
-          (file (plist-get hl :file)))
+      (user-error "%s" missing-msg))
+    (let ((file (plist-get hl :file)))
       (unless (and file (file-exists-p file))
         (user-error "Source file is missing: %s" file))
       (orgwise--edit-file
@@ -1074,16 +1074,26 @@ updated public plist.  The highlight id does not change."
          (let ((found (orgwise--locate-highlight hl)))
            (unless found
              (user-error "Could not find the highlight text in %s" file))
-           (orgwise--replace-note found clean))))
-      (let ((copy (copy-sequence hl)))
-        (setq copy (plist-put copy :note clean))
-        (puthash id copy orgwise--highlights))
+           (funcall edit-fn found))))
+      (puthash id (funcall update-fn (copy-sequence hl)) orgwise--highlights)
       (let ((cached (gethash file orgwise--files)))
         (when cached
           (setq cached (plist-put cached :hash nil))
           (puthash file cached orgwise--files)))
       (orgwise--save)
       (orgwise--public id))))
+
+;;;###autoload
+(defun orgwise-set-note (id note)
+  "Set the note of highlight ID to NOTE and update the Org source.
+NOTE nil or an empty string removes an existing note.  Return the
+updated public plist.  The highlight id does not change."
+  (let ((clean (orgwise-validate-note note)))
+    (orgwise--update-highlight-in-file
+     id
+     "Cannot edit note of a Missing highlight; re-link it first"
+     (lambda (found) (orgwise--replace-note found clean))
+     (lambda (copy) (plist-put copy :note clean)))))
 
 (defun orgwise--journal-fingerprint ()
   "Return a deterministic fingerprint of all files in `events/'."
@@ -1226,9 +1236,18 @@ aside and rebuilt from events."
          ((and loaded-cache (equal (plist-get loaded-cache :journal-fingerprint) fp))
           nil)
          (fp
+          (unless loaded-cache
+            ;; Rebuild highlights from Org files before replaying grade events
+            ;; so Frequency Tuning multipliers resolve accurately.
+            (setq orgwise--loaded t)
+            (dolist (file (orgwise--collect-files))
+              (condition-case err
+                  (orgwise--index-file file t)
+                (error
+                 (message "Orgwise: skipped %s (%s)"
+                          file (error-message-string err))))))
           (orgwise--replay-journal)
-          (when loaded-cache
-            (orgwise--save))))))))
+          (orgwise--save)))))))
 
 (defun orgwise--quarantine (file reason)
   "Rename FILE to a sidecar ending in REASON so it is not loaded again."

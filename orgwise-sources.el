@@ -380,8 +380,7 @@ DATE defaults to `orgwise-today' when computing due counts."
   (interactive)
   (let* ((id (orgwise-source-view--require-id))
          (chosen (or color
-                     (completing-read "Highlight colour: "
-                                      orgwise-colors nil nil))))
+                     (orgwise-read-color "Highlight colour or role: "))))
     (orgwise-set-color id chosen)
     (orgwise-source-view--render)))
 

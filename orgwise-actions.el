@@ -72,9 +72,8 @@ setting `orgwise-highlight-at-point-function' buffer-locally.")
 
 (defun orgwise--highlight-at-point-missing ()
   "Return the highlight plist at point in `orgwise-missing-mode'."
-  (when (and (derived-mode-p 'orgwise-missing-mode)
-             (fboundp 'orgwise-missing--id-at-point))
-    (let ((id (orgwise-missing--id-at-point)))
+  (when (derived-mode-p 'orgwise-missing-mode)
+    (let ((id (get-text-property (point) 'orgwise-missing-id)))
       (when id
         (orgwise--ensure)
         (orgwise--public id)))))
@@ -114,7 +113,7 @@ setting `orgwise-highlight-at-point-function' buffer-locally.")
                      (src (save-excursion
                             (goto-char pos)
                             (orgwise--source-at-point fmeta)))
-                     (ftags (plist-get fmeta :tags))
+                     (ftags (plist-get fmeta :file-tags))
                      (htags (save-excursion
                               (goto-char pos)
                               (and (not (org-before-first-heading-p))
@@ -179,6 +178,28 @@ first, then each resolver in `orgwise-highlight-at-point-functions'."
                (orgwise-run-action fn)))))
    orgwise-actions))
 
+(defun orgwise--action-transient-groups ()
+  "Return transient group vectors built from `orgwise-actions' by GROUP."
+  (let (order groups)
+    (dolist (entry orgwise-actions)
+      (pcase-let ((`(,key ,desc ,fn . ,rest) entry))
+        (let* ((group (or (and (stringp (car rest))
+                               (not (string-empty-p (car rest)))
+                               (car rest))
+                          "Actions"))
+               (spec (list key desc
+                           (lambda ()
+                             (interactive)
+                             (orgwise-run-action fn))))
+               (cell (assoc group groups)))
+          (if cell
+              (setcdr cell (append (cdr cell) (list spec)))
+            (push group order)
+            (push (cons group (list spec)) groups)))))
+    (mapcar (lambda (group)
+              (vconcat (list group) (cdr (assoc group groups))))
+            (nreverse order))))
+
 ;;;###autoload
 (defun orgwise-run-action (key-or-fn &optional hl)
   "Run a Synthesis Action identified by KEY-OR-FN on highlight HL.
@@ -199,13 +220,12 @@ resolve it via `orgwise-highlight-at-point'."
 ;;;###autoload (autoload 'orgwise-act "orgwise-actions" nil t)
 (transient-define-prefix orgwise-act ()
   "Run a Synthesis Action on the highlight at point."
-  ["Orgwise Synthesis Actions"
-   :class transient-column
+  [:class transient-columns
    :setup-children
    (lambda (_)
      (transient-parse-suffixes
       'orgwise-act
-      (orgwise--action-transient-specs)))])
+      (orgwise--action-transient-groups)))])
 
 ;;;; Built-in edit & navigation action wrappers
 
@@ -241,7 +261,7 @@ resolve it via `orgwise-highlight-at-point'."
   (let* ((target (orgwise--require-highlight hl))
          (id (plist-get target :id))
          (chosen (or color
-                     (completing-read "Colour: " orgwise-colors nil nil))))
+                     (orgwise-read-color "Colour or role: "))))
     (if id
         (orgwise-set-color id chosen)
       (orgwise-recolor-highlight chosen))))

@@ -555,12 +555,7 @@ display the exported text in `*orgwise-export*'."
 
 (defun orgwise-browse-recolor (color)
   "Recolour the highlight at point to COLOR."
-  (interactive
-   (let* ((choices (mapcar (lambda (c)
-                             (cons (orgwise-color-display-label c) c))
-                           orgwise-colors))
-          (pick (completing-read "Recolour to: " choices nil nil)))
-     (list (or (cdr (assoc pick choices)) pick))))
+  (interactive (list (orgwise-read-color "Recolour to: ")))
   (orgwise-set-color (orgwise-browse--id) color)
   (orgwise-browse--refresh))
 

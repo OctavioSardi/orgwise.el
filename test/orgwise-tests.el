@@ -2618,5 +2618,98 @@
       (when-let ((buf (get-buffer "*orgwise-digest*")))
         (kill-buffer buf)))))
 
+(ert-deftest orgwise-color-candidates-and-read-color ()
+  "Default Colour Roles appear in completion candidates and resolve cleanly."
+  (let ((cands (orgwise--color-candidates)))
+    (dolist (role '("Passage" "Action" "Idea" "Context" "Reference" "Question" "Legacy"))
+      (should (member role cands))
+      (should (member (orgwise-resolve-color role) orgwise-colors)))
+    (should (equal (orgwise-resolve-color "Passage") "yellow"))
+    (should (equal (orgwise-resolve-color "Action") "orange"))
+    (should (equal (orgwise-resolve-color "Context") "aqua"))
+    (should (equal (orgwise-resolve-color "Legacy") "red"))
+    (cl-letf (((symbol-function 'completing-read)
+               (lambda (_prompt _coll &rest _) "aqua (Context)")))
+      (should (equal (orgwise-read-color "Colour: ") "aqua")))))
+
+(ert-deftest orgwise-cache-delete-rebuilds-on-read-with-tuning ()
+  "Deleting cache transparently rebuilds highlights and preserves tuned intervals."
+  (orgwise-with-temp-home
+    (let ((orgwise-host-id "tune-host")
+          (orgwise-now-function (lambda () (encode-time 0 0 12 10 5 2026 t))))
+      (orgwise-test-write "tuned.org"
+                          "#+title: Tuned Book\n* Chapter\n[[hl:green][tuned memory]]\n")
+      (orgwise-index t)
+      (let* ((hl0 (orgwise-test-find "tuned memory"))
+             (id (plist-get hl0 :id))
+             (skey (plist-get hl0 :source-key))
+             (cfile (orgwise-cache-file)))
+        (orgwise-tune 'source skey 'less)
+        (orgwise-grade id 'good "2026-05-10")
+        (let* ((before (orgwise-test-find "tuned memory"))
+               (expected-interval (plist-get before :interval))
+               (expected-due (plist-get before :due)))
+          ;; With `less' (2.0x), first good grade (base 1 day) becomes 2 days.
+          (should (= expected-interval 2))
+          ;; Delete cache and reset in-memory state.
+          (delete-file cfile)
+          (should-not (file-exists-p cfile))
+          (orgwise--reset-state)
+          ;; Read API alone must rebuild highlights + replay tuning accurately.
+          (let* ((all (orgwise-highlights))
+                 (after (orgwise-test-find "tuned memory")))
+            (should (= (length all) 1))
+            (should after)
+            (should (= (plist-get after :interval) expected-interval))
+            (should (equal (plist-get after :due) expected-due))
+            (should (file-readable-p cfile))))))))
+
+(ert-deftest orgwise-highlight-at-point-unindexed-filetags ()
+  "Unindexed Org buffer preserves #+filetags in `orgwise-highlight-at-point'."
+  (with-temp-buffer
+    (insert "#+title: Unindexed Notes\n#+filetags: :research:reading:\n\n* Section :local:\n[[hl:yellow][unindexed quote]]\n")
+    (org-mode)
+    (goto-char (point-min))
+    (search-forward "unindexed quote")
+    (let ((hl (orgwise-highlight-at-point)))
+      (should hl)
+      (should (equal (plist-get hl :file-tags) '("research" "reading")))
+      (should (member "research" (plist-get hl :tags)))
+      (should (member "reading" (plist-get hl :tags)))
+      (should (member "local" (plist-get hl :tags))))))
+
+(ert-deftest orgwise-highlight-at-point-missing-header-returns-nil ()
+  "`orgwise-highlight-at-point' returns nil on header line in *orgwise-missing*."
+  (orgwise-with-temp-home
+    (let ((file (orgwise-test-write "gone.org" "* Notes\n[[hl:yellow][vanished quote]]\n")))
+      (orgwise-index t)
+      (delete-file file)
+      (orgwise-index t)
+      (orgwise-missing)
+      (unwind-protect
+          (with-current-buffer "*orgwise-missing*"
+            (goto-char (point-min))
+            (should (null (orgwise-highlight-at-point)))
+            (let ((pos (next-single-property-change (point-min) 'orgwise-missing-id)))
+              (should pos)
+              (goto-char pos)
+              (let ((hl (orgwise-highlight-at-point)))
+                (should hl)
+                (should (equal (plist-get hl :text) "vanished quote")))))
+        (when (get-buffer "*orgwise-missing*")
+          (kill-buffer "*orgwise-missing*"))))))
+
+(ert-deftest orgwise-actions-transient-groups-test ()
+  "Transient action layout groups actions by their GROUP label."
+  (let* ((groups (orgwise--action-transient-groups))
+         (names (mapcar (lambda (g) (aref g 0)) groups)))
+    (should (member "Synthesize" names))
+    (should (member "Edit" names))
+    (should (member "Navigate" names))
+    (should (>= (length groups) 3))
+    ;; Every group parses cleanly as Transient children.
+    (should (= (length (transient-parse-suffixes 'orgwise-act groups))
+               (length groups)))))
+
 (provide 'orgwise-tests)
 ;;; orgwise-tests.el ends here
