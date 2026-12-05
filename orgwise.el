@@ -382,6 +382,7 @@ invokes `org-capture' with this template key."
 (require 'orgwise-browse)
 (require 'orgwise-missing)
 (require 'orgwise-actions)
+(require 'orgwise-sources)
 (require 'orgwise-import)
 
 (provide 'orgwise)
