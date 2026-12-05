@@ -29,6 +29,8 @@
           (orgwise-import-style 'flow)
           (orgwise-kindle-color "yellow")
           (orgwise-kindle-note-color "blue")
+          (orgwise-host-id "test-host")
+          (orgwise-now-function nil)
           (org-directory org-dir))
      (make-directory org-dir t)
      (unwind-protect
@@ -547,10 +549,2167 @@
 
 (ert-deftest orgwise-review-keymap-grades-good ()
   (should (eq (lookup-key orgwise-review-mode-map "g") #'orgwise-review-good))
-  (should (eq (lookup-key orgwise-review-mode-map "a") #'orgwise-review-again))
+  (should (eq (lookup-key orgwise-review-mode-map (kbd "SPC")) #'orgwise-review-good))
   (should (eq (lookup-key orgwise-review-mode-map "h") #'orgwise-review-hard))
   (should (eq (lookup-key orgwise-review-mode-map "e") #'orgwise-review-easy))
+  (should (eq (lookup-key orgwise-review-mode-map "a") #'orgwise-act))
+  (should (eq (lookup-key orgwise-review-mode-map ".") #'orgwise-act))
   (should (eq (lookup-key orgwise-browse-mode-map (kbd "RET")) #'orgwise-browse-open)))
+
+(ert-deftest orgwise-host-id-and-clock-seam ()
+  (orgwise-with-temp-home
+    (let ((orgwise-host-id "laptop-1")
+          (orgwise-now-function (lambda () (encode-time 30 15 10 5 6 2026 t))))
+      (should (equal (orgwise-today) "2026-06-05"))
+      (should (equal (orgwise--host-id) "laptop-1"))
+      (should (string-suffix-p "events/laptop-1.eld" (orgwise-host-journal-file))))))
+
+(ert-deftest orgwise-portable-source-keys-and-json ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "sub/url-and-id.org"
+     (concat "* With URL\n:PROPERTIES:\n:ID: id-ignored\n:URL: https://example.com/a\n:END:\n\n"
+             "[[hl:green][from url]]\n\n"
+             "* With Org ID\n:PROPERTIES:\n:ID: 1234-abcd\n:END:\n\n"
+             "[[hl:blue][from org id]]\n\n"
+             "* Plain Heading\n[[hl:yellow][from rel path]]\n"))
+    (let* ((outside-dir (make-temp-file "orgwise-outside" t))
+           (outside-file (expand-file-name "outside.org" outside-dir))
+           (orgwise-files (list outside-file))
+           (json-file (expand-file-name "out.json" orgwise-directory)))
+      (unwind-protect
+          (progn
+            (with-temp-file outside-file
+              (insert "* Outside\n[[hl:aqua][from outside]]\n"))
+            (orgwise-index t)
+            (should (equal (plist-get (orgwise-test-find "from url") :source-key)
+                           "https://example.com/a"))
+            (should (equal (plist-get (orgwise-test-find "from org id") :source-key)
+                           "org-id:1234-abcd"))
+            (should (equal (plist-get (orgwise-test-find "from rel path") :source-key)
+                           "rel:sub/url-and-id.org"))
+            (should (equal (plist-get (orgwise-test-find "from outside") :source-key)
+                           "file:outside.org"))
+            (orgwise-export-json json-file)
+            (let* ((parsed (json-read-file json-file))
+                   (hls (append (alist-get 'highlights parsed) nil))
+                   (rel-hl (cl-find "from rel path" hls
+                                    :key (lambda (h) (alist-get 'text h))
+                                    :test #'equal)))
+              (should (equal (alist-get 'source_key rel-hl) "rel:sub/url-and-id.org"))))
+        (delete-directory outside-dir t)))))
+
+(ert-deftest orgwise-journal-appends-path-free-events ()
+  (orgwise-with-temp-home
+    (let ((orgwise-host-id "desk")
+          (orgwise-now-function (lambda () (encode-time 0 0 12 10 5 2026 t))))
+      (orgwise-test-write "notes.org" "* T\n[[hl:green][journalled passage]]\n")
+      (orgwise-index t)
+      (let* ((id (plist-get (orgwise-test-find "journalled passage") :id))
+             (jfile (orgwise-host-journal-file "desk")))
+        (orgwise-grade id 'good "2026-05-10")
+        (orgwise-add-tag id "craft")
+        (orgwise-mute id)
+        (orgwise-unmute id)
+        (orgwise-hotd "2026-05-10")
+        (should (file-readable-p jfile))
+        (let* ((raw (with-temp-buffer
+                      (insert-file-contents jfile)
+                      (buffer-string)))
+               (lines (split-string raw "\n" t)))
+          (should (= (length lines) 5))
+          ;; Must never contain absolute vault or store paths.
+          (should-not (string-match-p (regexp-quote (car orgwise-directories)) raw))
+          (should-not (string-match-p (regexp-quote orgwise-directory) raw))
+          (let ((events (mapcar #'read lines)))
+            (should (equal (mapcar (lambda (e) (plist-get e :type)) events)
+                           '(grade tag-add mute unmute hotd-pick)))
+            (should (equal (mapcar (lambda (e) (plist-get e :seq)) events)
+                           '(1 2 3 4 5)))
+            (should (equal (plist-get (car events) :id) "desk:1"))
+            (should (equal (plist-get (car events) :host) "desk"))))))))
+
+(ert-deftest orgwise-multi-host-replay-merges-deterministically ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "shared.org"
+     (concat "* Book\n:PROPERTIES:\n:ID: book-1\n:END:\n\n"
+             "[[hl:green][first idea]]\n\n"
+             "[[hl:blue][second idea]]\n"))
+    (orgwise-index t)
+    (let ((id1 (plist-get (orgwise-test-find "first idea") :id))
+          (id2 (plist-get (orgwise-test-find "second idea") :id)))
+      ;; Host alpha grades id1 on May 10 and mutes id2.
+      (let ((orgwise-host-id "alpha")
+            (orgwise-now-function (lambda () (encode-time 0 0 10 10 5 2026 t))))
+        (orgwise-grade id1 'good "2026-05-10")
+        (orgwise-mute id2))
+      ;; Host beta grades id1 on May 11 and tags id2.
+      (let ((orgwise-host-id "beta")
+            (orgwise-now-function (lambda () (encode-time 0 0 10 11 5 2026 t))))
+        (orgwise-grade id1 'good "2026-05-11")
+        (orgwise-add-tag id2 "focus"))
+      ;; Reset and replay from disk.
+      (orgwise--reset-state)
+      (orgwise--ensure)
+      (orgwise--replay-journal)
+      (let ((h1 (orgwise-test-find "first idea"))
+            (h2 (orgwise-test-find "second idea")))
+        (should (= (plist-get h1 :repetitions) 2))
+        (should (= (plist-get h1 :interval) 6))
+        (should (equal (plist-get h1 :due) "2026-05-17"))
+        (should (plist-get h2 :muted))
+        (should (member "focus" (plist-get h2 :review-tags)))))))
+
+(ert-deftest orgwise-compensating-undo-reverses-without-rewriting ()
+  (orgwise-with-temp-home
+    (let ((orgwise-host-id "laptop")
+          (orgwise-now-function (lambda () (encode-time 0 0 12 10 5 2026 t))))
+      (orgwise-test-write "u.org" "* T\n[[hl:green][undoable idea]]\n")
+      (orgwise-index t)
+      (let* ((id (plist-get (orgwise-test-find "undoable idea") :id))
+             (jfile (orgwise-host-journal-file "laptop"))
+             (ev-grade (orgwise-journal-append 'grade :hid id :grade 'good :date "2026-05-10"))
+             (ev-mute (orgwise-journal-append 'mute :hid id))
+             (ev-tag (orgwise-journal-append 'tag-add :hid id :tag "temp"))
+             (before-lines (length (split-string (with-temp-buffer
+                                                   (insert-file-contents jfile)
+                                                   (buffer-string))
+                                                 "\n" t))))
+        (should (= before-lines 3))
+        (should (= (plist-get (orgwise-test-find "undoable idea") :repetitions) 1))
+        (should (plist-get (orgwise-test-find "undoable idea") :muted))
+        (should (member "temp" (plist-get (orgwise-test-find "undoable idea") :review-tags)))
+        ;; Undo mute and tag, then grade.
+        (orgwise-undo (plist-get ev-mute :id))
+        (orgwise-undo (plist-get ev-tag :id))
+        (orgwise-undo (plist-get ev-grade :id))
+        (let ((after-lines (length (split-string (with-temp-buffer
+                                                   (insert-file-contents jfile)
+                                                   (buffer-string))
+                                                 "\n" t)))
+              (hl (orgwise-test-find "undoable idea")))
+          ;; Journal only grew; never rewritten or truncated.
+          (should (= after-lines 6))
+          (should (= (plist-get hl :repetitions) 0))
+          (should-not (plist-get hl :muted))
+          (should-not (member "temp" (plist-get hl :review-tags))))))))
+
+(ert-deftest orgwise-cache-delete-rebuilds-with-zero-history-loss ()
+  (orgwise-with-temp-home
+    (let ((orgwise-host-id "workstation")
+          (orgwise-now-function (lambda () (encode-time 0 0 12 10 5 2026 t))))
+      (orgwise-test-write "book.org" "* Chapter\n:PROPERTIES:\n:ID: ch-1\n:END:\n\n[[hl:green][durable memory]]\n")
+      (orgwise-index t)
+      (let* ((id (plist-get (orgwise-test-find "durable memory") :id))
+             (cfile (orgwise-cache-file))
+             (file-info (gethash (file-truename (expand-file-name "book.org" (car orgwise-directories)))
+                                 orgwise--files)))
+        ;; Cache stores mtime, size, and hash.
+        (should (file-readable-p cfile))
+        (should (plist-get file-info :hash))
+        (should (plist-get file-info :mtime))
+        (should (integerp (plist-get file-info :size)))
+        ;; Perform durable mutations.
+        (orgwise-grade id 'good "2026-05-10")
+        (orgwise-add-tag id "deep")
+        ;; Delete the local cache completely and reset memory.
+        (delete-file cfile)
+        (should-not (file-exists-p cfile))
+        (orgwise--reset-state)
+        ;; Rebuild from Org files + events/*.eld.
+        (orgwise-index)
+        (should (file-readable-p cfile))
+        (let ((hl (orgwise-test-find "durable memory")))
+          (should (equal (plist-get hl :id) id))
+          (should (= (plist-get hl :repetitions) 1))
+          (should (equal (plist-get hl :due) "2026-05-11"))
+          (should (member "deep" (plist-get hl :review-tags)))
+          (should (= (orgwise-review-streak "2026-05-10") 1)))))))
+
+(ert-deftest orgwise-v1-store-migrates-losslessly ()
+  (orgwise-with-temp-home
+    (let* ((orgwise-host-id "mig-host")
+           (orgwise-now-function (lambda () (encode-time 0 0 12 17 5 2026 t)))
+           (file (orgwise-test-write "v1.org" "* V1\n[[hl:green][first]]\n[[hl:blue][second]]\n"))
+           (v1-store (orgwise-store-file))
+           (v1-data
+            (list :version 1
+                  :package "0.1.0"
+                  :saved "2026-05-17T10:00:00"
+                  :files (list (list :file file :hash "abc" :injected nil))
+                  :highlights
+                  (list (list :id "h1" :text "first" :color "green" :file file
+                              :pos 10 :line 2 :first-seen "2026-05-01" :missing nil)
+                        (list :id "h2" :text "second" :color "blue" :file file
+                              :pos 30 :line 3 :first-seen "2026-05-01" :missing nil))
+                  :reviews
+                  (list (list :id "h1" :ease 2.6 :interval 15 :repetitions 3
+                              :due "2026-06-01" :last-review "2026-05-17" :lapses 1
+                              :muted nil :tags '("insight") :hotd-count 2
+                              :last-hotd "2026-05-10")
+                        (list :id "h2" :ease 2.5 :interval 0 :repetitions 0
+                              :due "2026-05-01" :last-review nil :lapses 0
+                              :muted t :tags nil :hotd-count 0 :last-hotd nil))
+                  :reviewed-days '(("2026-05-17" . 2) ("2026-05-16" . 1))
+                  :hotd '(:date "2026-05-17" :id "h1"))))
+      (make-directory orgwise-directory t)
+      (with-temp-file v1-store
+        (pp v1-data (current-buffer)))
+      ;; Trigger automatic migration on first load.
+      (let* ((all (orgwise-highlights :include-muted t))
+             (h1 (cl-find "h1" all :key (lambda (h) (plist-get h :id)) :test #'equal))
+             (h2 (cl-find "h2" all :key (lambda (h) (plist-get h :id)) :test #'equal))
+             (jfile (orgwise-host-journal-file "mig-host")))
+        (should-not (file-exists-p v1-store))
+        (should (file-readable-p (concat v1-store ".v1.bak")))
+        (should (file-readable-p jfile))
+        (should (= (plist-get h1 :repetitions) 3))
+        (should (= (plist-get h1 :interval) 15))
+        (should (= (plist-get h1 :lapses) 1))
+        (should (equal (plist-get h1 :due) "2026-06-01"))
+        (should (member "insight" (plist-get h1 :review-tags)))
+        (should (= (plist-get h1 :hotd-count) 2))
+        (should (plist-get h2 :muted))
+        (should (= (orgwise-review-streak "2026-05-17") 2))
+        (should (equal (plist-get (orgwise-hotd "2026-05-17") :id) "h1"))
+        ;; Ensure journal has no absolute file paths.
+        (let ((raw (with-temp-buffer (insert-file-contents jfile) (buffer-string))))
+          (should-not (string-match-p (regexp-quote (car orgwise-directories)) raw)))))))
+
+(ert-deftest orgwise-evil-byte-compiled-modes ()
+  (let* ((tmp (make-temp-file "orgwise-elc-test" t))
+         (emacs (expand-file-name invocation-name invocation-directory))
+         (files '("orgwise.el" "orgwise-parse.el" "orgwise-index.el"
+                  "orgwise-author.el" "orgwise-review.el" "orgwise-digest.el"
+                  "orgwise-browse.el" "orgwise-missing.el" "orgwise-actions.el"
+                  "orgwise-sources.el" "orgwise-import.el")))
+    (unwind-protect
+        (progn
+          (dolist (f files)
+            (copy-file (expand-file-name f orgwise-test-root)
+                       (expand-file-name f tmp)))
+          (let ((compile-status
+                 (apply #'call-process emacs nil nil nil
+                        "-Q" "--batch" "-L" tmp
+                        "--eval" "(setq byte-compile-error-on-warn t)"
+                        "-f" "batch-byte-compile"
+                        (mapcar (lambda (f) (expand-file-name f tmp)) files))))
+            (should (= compile-status 0)))
+          (let* ((script
+                  (prin1-to-string
+                   '(progn
+                      (defvar orgwise-test-evil-states nil)
+                      (defvar orgwise-test-evil-keys nil)
+                      (defvar orgwise-test-evil-normal-modes nil)
+                      (defmacro evil-define-key (&rest _args)
+                        (error "evil-define-key macro must not be called"))
+                      (defun evil-set-initial-state (mode state)
+                        (push (cons mode state) orgwise-test-evil-states))
+                      (defun evil-define-key* (state keymap &rest bindings)
+                        (push (list state keymap bindings) orgwise-test-evil-keys))
+                      (defun evil-normal-state (&optional _arg)
+                        (push major-mode orgwise-test-evil-normal-modes))
+                      (require 'orgwise)
+                      (dolist (mode '(orgwise-review-mode
+                                      orgwise-digest-mode
+                                      orgwise-browse-mode
+                                      orgwise-stats-mode
+                                      orgwise-missing-mode
+                                      orgwise-sources-mode
+                                      orgwise-source-view-mode))
+                        (with-temp-buffer
+                          (funcall mode)))
+                      (let ((review-entry
+                             (cl-find orgwise-review-mode-map orgwise-test-evil-keys
+                                      :key #'cadr :test #'eq))
+                            (digest-entry
+                             (cl-find orgwise-digest-mode-map orgwise-test-evil-keys
+                                      :key #'cadr :test #'eq))
+                            (browse-entry
+                             (cl-find orgwise-browse-mode-map orgwise-test-evil-keys
+                                      :key #'cadr :test #'eq))
+                            (stats-entry
+                             (cl-find orgwise-stats-mode-map orgwise-test-evil-keys
+                                      :key #'cadr :test #'eq))
+                            (missing-entry
+                             (cl-find orgwise-missing-mode-map orgwise-test-evil-keys
+                                      :key #'cadr :test #'eq))
+                            (sources-entry
+                             (cl-find orgwise-sources-mode-map orgwise-test-evil-keys
+                                      :key #'cadr :test #'eq))
+                            (source-view-entry
+                             (cl-find orgwise-source-view-mode-map orgwise-test-evil-keys
+                                      :key #'cadr :test #'eq)))
+                        (unless (and (eq (alist-get 'orgwise-review-mode orgwise-test-evil-states) 'normal)
+                                     (eq (alist-get 'orgwise-digest-mode orgwise-test-evil-states) 'normal)
+                                     (eq (alist-get 'orgwise-browse-mode orgwise-test-evil-states) 'normal)
+                                     (eq (alist-get 'orgwise-stats-mode orgwise-test-evil-states) 'normal)
+                                     (eq (alist-get 'orgwise-missing-mode orgwise-test-evil-states) 'normal)
+                                     (eq (alist-get 'orgwise-sources-mode orgwise-test-evil-states) 'normal)
+                                     (eq (alist-get 'orgwise-source-view-mode orgwise-test-evil-states) 'normal))
+                          (error "Missing evil-set-initial-state: %S" orgwise-test-evil-states))
+                        (unless (and review-entry digest-entry browse-entry stats-entry missing-entry
+                                     sources-entry source-view-entry)
+                          (error "Missing evil-define-key* entries: review=%S digest=%S browse=%S stats=%S missing=%S sources=%S source-view=%S"
+                                 (and review-entry t) (and digest-entry t) (and browse-entry t) (and stats-entry t)
+                                 (and missing-entry t) (and sources-entry t) (and source-view-entry t)))
+                        (unless (and (memq 'orgwise-review-mode orgwise-test-evil-normal-modes)
+                                     (memq 'orgwise-digest-mode orgwise-test-evil-normal-modes)
+                                     (memq 'orgwise-browse-mode orgwise-test-evil-normal-modes)
+                                     (memq 'orgwise-stats-mode orgwise-test-evil-normal-modes)
+                                     (memq 'orgwise-missing-mode orgwise-test-evil-normal-modes)
+                                     (memq 'orgwise-sources-mode orgwise-test-evil-normal-modes)
+                                     (memq 'orgwise-source-view-mode orgwise-test-evil-normal-modes))
+                          (error "Missing evil-normal-state calls: %S" orgwise-test-evil-normal-modes))))))
+                 (output-buf (generate-new-buffer " *orgwise-elc-test*"))
+                 (status nil))
+            (unwind-protect
+                (progn
+                  (setq status (call-process emacs nil output-buf nil
+                                             "-Q" "--batch" "-L" tmp
+                                             "--eval" script))
+                  (unless (= status 0)
+                    (ert-fail (format "Byte-compiled Evil subprocess failed (%d):\n%s"
+                                      status
+                                      (with-current-buffer output-buf (buffer-string))))))
+              (kill-buffer output-buf))))
+      (delete-directory tmp t))))
+
+(ert-deftest orgwise-fallback-hl-link-registration ()
+  "Register fallback `hl:' link only when not already registered."
+  ;; When `hl' is absent, `orgwise-register-hl-link' registers it.
+  (let ((org-link-parameters (cl-remove "hl" org-link-parameters
+                                        :key #'car :test #'equal)))
+    (should-not (assoc "hl" org-link-parameters))
+    (should (orgwise-register-hl-link))
+    (let ((entry (assoc "hl" org-link-parameters)))
+      (should entry)
+      (should (plist-get (cdr entry) :face))
+      (should (plist-get (cdr entry) :export))
+      (should (plist-get (cdr entry) :follow))
+      (should (eq (funcall (plist-get (cdr entry) :face) "green")
+                  'orgwise-hl-green))
+      (should (equal (funcall (plist-get (cdr entry) :export)
+                              "green" "hello" 'html)
+                     "<mark class=\"orgwise-hl orgwise-hl-green\">hello</mark>"))
+      (should (equal (funcall (plist-get (cdr entry) :export)
+                              "green" "hello" 'ascii)
+                     "hello"))))
+  ;; When `hl' is already registered (e.g. by org-reader), do not overwrite it.
+  (let* ((sentinel-face (lambda (_path) 'bold))
+         (org-link-parameters
+          (cons (list "hl" :face sentinel-face)
+                (cl-remove "hl" org-link-parameters
+                           :key #'car :test #'equal))))
+    (should-not (orgwise-register-hl-link))
+    (should (eq (plist-get (cdr (assoc "hl" org-link-parameters)) :face)
+                sentinel-face))))
+
+(ert-deftest orgwise-author-highlight-region-splits-paragraphs ()
+  "Highlighting a multi-paragraph region splits cleanly across blank lines."
+  (with-temp-buffer
+    (org-mode)
+    (insert "First paragraph line one\nline two.\n\nSecond paragraph.\n\nThird.")
+    (orgwise-highlight-region (point-min) (point-max) "idea")
+    (should (equal (buffer-string)
+                   (concat "[[hl:green][First paragraph line one\nline two.]]\n\n"
+                           "[[hl:green][Second paragraph.]]\n\n"
+                           "[[hl:green][Third.]]")))
+    ;; Verify the parser reads all three highlights cleanly.
+    (let ((parsed (orgwise-parse-string (buffer-string))))
+      (should (= (length parsed) 3))
+      (should (equal (mapcar (lambda (h) (plist-get h :color)) parsed)
+                     '("green" "green" "green"))))))
+
+(ert-deftest orgwise-author-recolor-and-unhighlight ()
+  "Recolouring updates colour in place; unhighlighting unwraps link and optional note."
+  (with-temp-buffer
+    (org-mode)
+    (insert "Before [[hl:yellow][keep this]][fn:: a note] after.")
+    (goto-char (point-min))
+    (search-forward "keep")
+    (orgwise-recolor-highlight "reference")
+    (should (equal (buffer-string)
+                   "Before [[hl:blue][keep this]][fn:: a note] after."))
+    ;; Unhighlight without prefix arg preserves the note.
+    (goto-char (point-min))
+    (search-forward "keep")
+    (orgwise-unhighlight nil)
+    (should (equal (buffer-string)
+                   "Before keep this[fn:: a note] after.")))
+  ;; With prefix arg, unhighlight also removes the trailing inline note.
+  (with-temp-buffer
+    (org-mode)
+    (insert "Before [[hl:green][drop note too]][fn:: gone] after.")
+    (goto-char (point-min))
+    (search-forward "drop")
+    (orgwise-unhighlight t)
+    (should (equal (buffer-string)
+                   "Before drop note too after."))))
+
+(ert-deftest orgwise-set-color-updates-file-and-rejects-missing ()
+  "`orgwise-set-color' updates the Org file and rejects Missing highlights."
+  (orgwise-with-temp-home
+    (let ((file (orgwise-test-write
+                 "notes.org"
+                 "#+title: Notes\n\n[[hl:yellow][recolour me]]\n")))
+      (orgwise-index)
+      (let* ((hl (orgwise-test-find "recolour me"))
+             (id (plist-get hl :id))
+             (updated (orgwise-set-color id "purple")))
+        (should (equal (plist-get updated :color) "purple"))
+        (with-temp-buffer
+          (insert-file-contents file)
+          (should (string-match-p "\\[\\[hl:purple\\]\\[recolour me\\]\\]"
+                                  (buffer-string))))
+        ;; Delete the highlight from the file so it becomes Missing.
+        (orgwise-test-write "notes.org" "#+title: Notes\n\nNo highlights.\n")
+        (orgwise-index)
+        (should (plist-get (car (orgwise-highlights :include-missing t)) :missing))
+        (should-error (orgwise-set-color id "green") :type 'user-error)))))
+
+(ert-deftest orgwise-popup-note-validation-and-roundtrip ()
+  "Popup note editor preserves single newlines and rejects invalid syntax."
+  (orgwise-with-temp-home
+    (let ((file (orgwise-test-write
+                 "notes.org"
+                 "#+title: Notes\n\n[[hl:yellow][annotate me]]\n")))
+      (orgwise-index)
+      (let* ((hl (orgwise-test-find "annotate me"))
+             (id (plist-get hl :id)))
+        ;; Invalid notes are rejected with user-error, not silently stripped.
+        (should-error (orgwise-set-note id "line 1\n\nline 2") :type 'user-error)
+        (should-error (orgwise-set-note id "unbalanced [bracket") :type 'user-error)
+        (should-error (orgwise-set-note id "unbalanced bracket]") :type 'user-error)
+        (should-error (orgwise-set-note id "nested [[link]] here") :type 'user-error)
+        ;; Valid multiline note with balanced single-level brackets round-trips.
+        (let ((updated (orgwise-set-note id "line one [1]\nline two")))
+          (should (equal (plist-get updated :note) "line one [1]\nline two")))
+        (orgwise--reset-state)
+        (orgwise-index t)
+        (should (equal (plist-get (orgwise-test-find "annotate me") :note)
+                       "line one [1]\nline two"))
+        ;; Popup editor via `orgwise-edit-note' commits on C-c C-c and cancels on C-c C-k.
+        (let* ((refreshed nil)
+               (buf (orgwise-edit-note id (lambda () (setq refreshed t)))))
+          (should (buffer-live-p buf))
+          (with-current-buffer buf
+            (should (derived-mode-p 'orgwise-note-edit-mode))
+            (should (equal (buffer-string) "line one [1]\nline two"))
+            ;; Attempting to commit a blank line errors and keeps buffer open.
+            (erase-buffer)
+            (insert "bad\n\nnote")
+            (should-error (orgwise-note-edit-commit) :type 'user-error)
+            (should (buffer-live-p buf))
+            ;; Fix and commit.
+            (erase-buffer)
+            (insert "edited line 1\nedited line 2")
+            (orgwise-note-edit-commit))
+          (should-not (buffer-live-p buf))
+          (should refreshed)
+          (should (equal (plist-get (orgwise-test-find "annotate me") :note)
+                         "edited line 1\nedited line 2")))
+        ;; Cancel leaves note unchanged.
+        (let ((buf (orgwise-edit-note id)))
+          (with-current-buffer buf
+            (erase-buffer)
+            (insert "discarded")
+            (orgwise-note-edit-cancel))
+          (should-not (buffer-live-p buf))
+          (should (equal (plist-get (orgwise-test-find "annotate me") :note)
+                         "edited line 1\nedited line 2")))
+        ;; Reject editing a note on a Missing highlight.
+        (orgwise-test-write "notes.org" "#+title: Notes\n\nGone.\n")
+        (orgwise-index)
+        (should-error (orgwise-set-note id "new note") :type 'user-error)
+        (should-error (orgwise-edit-note id) :type 'user-error)
+        (ignore file)))))
+
+(ert-deftest orgwise-annotate-highlight-in-org-buffer ()
+  "`orgwise-annotate-highlight' opens popup editor and writes back to Org buffer."
+  (with-temp-buffer
+    (org-mode)
+    (insert "Text [[hl:green][highlighted]][fn:: old note] end.")
+    (goto-char (point-min))
+    (search-forward "highlighted")
+    (let ((edit-buf (orgwise-annotate-highlight)))
+      (should (buffer-live-p edit-buf))
+      (with-current-buffer edit-buf
+        (should (equal (buffer-string) "old note"))
+        (erase-buffer)
+        (insert "new line 1\nnew line 2")
+        (orgwise-note-edit-commit))
+      (should-not (buffer-live-p edit-buf)))
+    (should (equal (buffer-string)
+                   "Text [[hl:green][highlighted]][fn:: new line 1\nnew line 2] end."))))
+
+(ert-deftest orgwise-color-roles-customization-and-stats ()
+  (orgwise-with-temp-home
+    (should (equal (orgwise-color-role-label "yellow") "Passage"))
+    (should (equal (orgwise-color-role-label "green") "Idea"))
+    (should (= (orgwise-color-role-multiplier "green") 1.0))
+    (should (equal (orgwise-color-display-label "green") "green (Idea)"))
+    (let ((orgwise-color-roles
+           '(("green" . (:label "Insight" :multiplier 0.5))
+             ("blue" . "Citation"))))
+      (should (equal (orgwise-color-role-label "green") "Insight"))
+      (should (= (orgwise-color-role-multiplier "green") 0.5))
+      (should (equal (orgwise-color-role-label "blue") "Citation"))
+      (should (= (orgwise-color-role-multiplier "blue") 1.0))
+      (should (equal (orgwise-resolve-color "Insight") "green"))
+      (orgwise-test-write "roles.org"
+                          "#+title: Roles\n\n[[hl:green][A key insight.]]\n")
+      (orgwise-index)
+      (should (= (length (orgwise-highlights :color "Insight")) 1))
+      (save-window-excursion
+        (orgwise-stats)
+        (with-current-buffer "*orgwise-stats*"
+          (should (string-match-p "green (Insight)" (buffer-string))))))))
+
+(ert-deftest orgwise-frequency-tuning-precedence-exclusion-and-replay ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "tuned.org"
+     (concat "#+title: Tuned Book\n"
+             "#+filetags: :deep:focus:\n"
+             ":PROPERTIES:\n:URL: https://example.com/tuned\n:END:\n\n"
+             "[[hl:green][First tuned passage.]]\n"
+             "[[hl:blue][Second tuned passage.]]\n"))
+    (orgwise-index)
+    (let* ((hl-green (orgwise-test-find "First tuned passage."))
+           (hl-blue (orgwise-test-find "Second tuned passage."))
+           (skey (plist-get hl-green :source-key)))
+      ;; Default neutral multiplier is 1.0 and not excluded.
+      (should (= (orgwise-effective-multiplier hl-green) 1.0))
+      (should-not (orgwise-tuning-excluded-p hl-green))
+      (should (= (length (orgwise-due "2099-01-01")) 2))
+
+      ;; Multiplicative combination across source, tag, and color.
+      (orgwise-tune 'source skey 'more)      ; 0.5
+      (orgwise-tune 'tag "deep" 'less)       ; 2.0
+      (orgwise-tune 'color "green" 'more)    ; 0.5
+      (should (eq (orgwise-tuning-level 'source skey) 'more))
+      (should (eq (orgwise-tuning-level 'tag "deep") 'less))
+      (should (eq (orgwise-tuning-level 'color "Idea") 'more))
+      ;; 0.5 * 2.0 * 0.5 = 0.5 for green; 0.5 * 2.0 = 1.0 for blue.
+      (should (= (orgwise-effective-multiplier hl-green) 0.5))
+      (should (= (orgwise-effective-multiplier hl-blue) 1.0))
+
+      ;; Clamping to orgwise-tuning-clamp (0.25 . 4.0).
+      (orgwise-tune 'tag "focus" 'more)      ; 0.5 -> 0.5 * 2.0 * 0.5 * 0.5 = 0.25
+      (let ((orgwise-color-roles '(("green" . (:label "Idea" :multiplier 0.5)))))
+        ;; 0.25 * 0.5 = 0.125, clamped to 0.25.
+        (should (= (orgwise-effective-multiplier hl-green) 0.25)))
+
+      ;; `never' on any matching scope overrides numeric multipliers and excludes from due.
+      (let ((never-ev (orgwise-tune 'color "green" 'never)))
+        (should (orgwise-tuning-excluded-p hl-green))
+        (should (null (orgwise-effective-multiplier hl-green)))
+        (should-not (orgwise-tuning-excluded-p hl-blue))
+        (should (= (length (orgwise-due "2099-01-01")) 1))
+        (should (equal (plist-get (car (orgwise-due "2099-01-01")) :id)
+                       (plist-get hl-blue :id)))
+
+        ;; Journal replay preserves tuning across cache rebuild.
+        (delete-file (orgwise-cache-file))
+        (orgwise--reset-state)
+        (orgwise-index)
+        (should (eq (orgwise-tuning-level 'color "green") 'never))
+        (should (orgwise-tuning-excluded-p (orgwise-test-find "First tuned passage.")))
+
+        ;; Compensating undo restores previous tuning.
+        (orgwise-undo (plist-get never-ev :id))
+        (should (eq (orgwise-tuning-level 'color "green") 'more))
+        (should-not (orgwise-tuning-excluded-p (orgwise-test-find "First tuned passage.")))
+        (should (= (length (orgwise-due "2099-01-01")) 2))))))
+
+(ert-deftest orgwise-tuning-scales-intervals-caps-max-and-previews ()
+  (orgwise-with-temp-home
+    (orgwise-test-write "cap.org" "#+title: Cap\n\n[[hl:green][Long-lived idea.]]\n")
+    (orgwise-index)
+    (let* ((hl (orgwise-test-find "Long-lived idea."))
+           (id (plist-get hl :id)))
+      ;; Tune green to `less' (2.0x): 2nd good review normally 6d -> 12d.
+      (orgwise-tune 'color "green" 'less)
+      ;; 1st good: 1d * 2.0 = 2d.
+      (let ((preview1 (orgwise-preview-interval hl 'good "2026-04-01")))
+        (should (= (plist-get preview1 :interval) 2))
+        (should (equal (plist-get preview1 :due) "2026-04-03"))
+        (should (= (plist-get preview1 :multiplier) 2.0))
+        (should-not (plist-get preview1 :excluded)))
+      (let ((after1 (orgwise-grade id 'good "2026-04-01")))
+        (should (= (plist-get after1 :interval) 2))
+        (should (equal (plist-get after1 :due) "2026-04-03")))
+      ;; 2nd good: base 6d * 2.0 = 12d.
+      (let ((after2 (orgwise-grade id 'good "2026-04-03")))
+        (should (= (plist-get after2 :interval) 12))
+        (should (equal (plist-get after2 :due) "2026-04-15")))
+
+      ;; orgwise-max-interval caps large intervals.
+      (let ((card '(:ease 2.5 :interval 200 :repetitions 5 :lapses 0)))
+        (let ((orgwise-max-interval 365))
+          (should (= (plist-get (orgwise-sm2-apply card 'good "2026-04-01" 1.0) :interval)
+                     365)))
+        ;; nil means uncapped: 200 * 2.5 = 500.
+        (let ((orgwise-max-interval nil))
+          (should (= (plist-get (orgwise-sm2-apply card 'good "2026-04-01" 1.0) :interval)
+                     500)))))))
+
+(ert-deftest orgwise-public-plist-and-json-include-color-role-and-tuning ()
+  (orgwise-with-temp-home
+    (orgwise-test-write "export.org" "#+title: Export\n\n[[hl:purple][Why does this work?]]\n")
+    (orgwise-index)
+    (orgwise-tune 'color "purple" 'more)
+    (let* ((hl (orgwise-test-find "Why does this work?"))
+           (tuning (plist-get hl :tuning))
+           (json-file (expand-file-name "out.json" orgwise-directory)))
+      (should (equal (plist-get hl :color) "purple"))
+      (should (equal (plist-get hl :color-role) "Question"))
+      (should (equal (plist-get tuning :excluded) nil))
+      (should (= (plist-get tuning :multiplier) 0.5))
+      (orgwise-export-json json-file)
+      (let* ((parsed (with-temp-buffer
+                       (insert-file-contents json-file)
+                       (json-parse-buffer :object-type 'alist :array-type 'list)))
+             (item (car (alist-get 'highlights parsed)))
+             (json-tuning (alist-get 'tuning item)))
+        (should (equal (alist-get 'color item) "purple"))
+        (should (equal (alist-get 'color_role item) "Question"))
+        (should (eq (alist-get 'excluded json-tuning) :false))
+        (should (= (alist-get 'multiplier json-tuning) 0.5))))))
+
+;;; Missing highlights triage (Re-link & Prune)
+
+(ert-deftest orgwise-prune-excludes-from-views-and-stats ()
+  (orgwise-with-temp-home
+    (let* ((file (orgwise-test-write
+                  "notes.org"
+                  (concat "#+title: Notes\n\n"
+                          "* Ch 1\n"
+                          "[[hl:yellow][Keep this active highlight.]]\n"
+                          "[[hl:blue][Remove this highlight soon.]]\n")))
+           (_ (orgwise-index))
+           (missing-id (plist-get (orgwise-test-find "Remove this highlight soon.") :id)))
+      ;; Remove the second highlight so it becomes missing.
+      (let ((updated (concat "#+title: Notes\n\n* Ch 1\n"
+                             "[[hl:yellow][Keep this active highlight.]]\n")))
+        (with-temp-file file (insert updated))
+        (orgwise-index)
+        (should (cl-find missing-id (orgwise-highlights :include-missing t)
+                         :key (lambda (hl) (plist-get hl :id)) :test #'equal))
+        ;; Prune the missing highlight.
+        (orgwise-prune missing-id)
+        ;; Org file must remain untouched.
+        (should (equal (with-temp-buffer (insert-file-contents file) (buffer-string))
+                       updated))
+        ;; Excluded from default and :include-missing queries.
+        (should-not (cl-find missing-id (orgwise-highlights :include-missing t :include-muted t)
+                             :key (lambda (hl) (plist-get hl :id)) :test #'equal))
+        ;; Still queryable when :include-pruned t is explicitly requested.
+        (should (cl-find missing-id
+                         (orgwise-highlights :include-missing t :include-muted t :include-pruned t)
+                         :key (lambda (hl) (plist-get hl :id)) :test #'equal))
+        ;; Excluded from orgwise-stats missing count.
+        (save-window-excursion
+          (orgwise-stats)
+          (with-current-buffer "*orgwise-stats*"
+            (should (string-match-p "1 active, 0 muted, 0 missing" (buffer-string)))))
+        ;; Persists across reset/reload via journal.
+        (orgwise--reset-state)
+        (should-not (cl-find missing-id (orgwise-highlights :include-missing t :include-muted t)
+                             :key (lambda (hl) (plist-get hl :id)) :test #'equal))
+        (let ((journal (with-temp-buffer
+                         (insert-file-contents (orgwise-host-journal-file))
+                         (buffer-string))))
+          (should (string-match-p ":type prune" journal))
+          (should-not (string-match-p (regexp-quote file) journal)))))))
+
+(ert-deftest orgwise-relink-transfers-history-and-replays-across-hosts ()
+  (orgwise-with-temp-home
+    (let* ((orgwise-host-id "host-a")
+           (file (orgwise-test-write
+                  "book.org"
+                  (concat "#+title: Deep Work\n\n"
+                          "* Ch 1\n"
+                          "[[hl:yellow][Original passage about deliberate practice.]]\n")))
+           (_ (orgwise-index))
+           (old-id (plist-get (orgwise-test-find "Original passage about deliberate practice.") :id)))
+      ;; Build full history on old-id.
+      (orgwise-grade old-id 'good "2026-04-01")
+      (orgwise-add-tag old-id "deep")
+      (orgwise-mute old-id)
+      (orgwise-journal-append 'promote :hid old-id :target "notes/evergreen.org")
+      ;; Rewrite the highlight beyond fuzzy rematch threshold.
+      (let ((updated (concat "#+title: Deep Work\n\n* Ch 1\n"
+                             "[[hl:yellow][Completely rewritten sentence on focus.]]\n")))
+        (with-temp-file file (insert updated))
+        (orgwise-index)
+        (let ((new-id (plist-get (orgwise-test-find "Completely rewritten sentence on focus.") :id)))
+          (should-not (equal old-id new-id))
+          (orgwise-add-tag new-id "fresh")
+          (orgwise-journal-append 'promote :hid new-id :target "notes/second.org")
+          ;; Re-link from a second host.
+          (let ((orgwise-host-id "host-b"))
+            (orgwise-relink old-id new-id)
+            (let ((journal (with-temp-buffer
+                             (insert-file-contents (orgwise-host-journal-file "host-b"))
+                             (buffer-string))))
+              (should (string-match-p ":type relink" journal))
+              (should-not (string-match-p (regexp-quote file) journal))))
+          ;; Org file untouched.
+          (should (equal (with-temp-buffer (insert-file-contents file) (buffer-string))
+                         updated))
+          ;; Verify on host-b immediately and after cross-host replay on host-a.
+          (dolist (host '("host-b" "host-a"))
+            (let ((orgwise-host-id host))
+              (orgwise--reset-state)
+              (let ((all (orgwise-highlights :include-missing t :include-muted t)))
+                (should-not (cl-find old-id all :key (lambda (h) (plist-get h :id)) :test #'equal))
+                (let ((target (cl-find new-id all :key (lambda (h) (plist-get h :id)) :test #'equal)))
+                  (should target)
+                  (should (= (plist-get target :interval) 1))
+                  (should (= (plist-get target :repetitions) 1))
+                  (should (equal (plist-get target :due) "2026-04-02"))
+                  (should (equal (plist-get target :last-review) "2026-04-01"))
+                  (should (plist-get target :muted))
+                  (should (member "deep" (plist-get target :review-tags)))
+                  (should (member "fresh" (plist-get target :review-tags)))
+                  (should (member "notes/evergreen.org" (plist-get target :promoted-to)))
+                  (should (member "notes/second.org" (plist-get target :promoted-to))))))))))))
+
+(ert-deftest orgwise-relink-candidates-rank-same-file-and-similarity ()
+  (orgwise-with-temp-home
+    (let* ((book (orgwise-test-write
+                  "book.org"
+                  (concat "#+title: Book\n\n* Ch 1\n"
+                          "[[hl:yellow][Deliberate practice builds deep skill over time.]]\n"
+                          "[[hl:yellow][Unrelated note about cooking pasta.]]\n"
+                          "[[hl:yellow][Deliberate practice creates lasting skill.]]\n")))
+           (_other (orgwise-test-write
+                    "other.org"
+                    (concat "#+title: Other\n\n* Ch 1\n"
+                            "[[hl:yellow][Deliberate practice builds deep skill quickly.]]\n"
+                            "[[hl:yellow][Completely different topic about astronomy.]]\n")))
+           (_ (orgwise-index))
+           (missing-id (plist-get (orgwise-test-find "Deliberate practice builds deep skill over time.") :id)))
+      ;; Remove the first highlight from book.org so it becomes missing.
+      (with-temp-file book
+        (insert (concat "#+title: Book\n\n* Ch 1\n"
+                        "[[hl:yellow][Unrelated note about cooking pasta.]]\n"
+                        "[[hl:yellow][Deliberate practice creates lasting skill.]]\n")))
+      (orgwise-index)
+      (let* ((missing-hl (cl-find missing-id (orgwise-highlights :include-missing t)
+                                  :key (lambda (h) (plist-get h :id)) :test #'equal))
+             (cands (orgwise-relink-candidates missing-hl))
+             (texts (mapcar (lambda (h) (plist-get h :text)) cands)))
+        (should (plist-get missing-hl :missing))
+        (should (equal texts
+                       '("Deliberate practice creates lasting skill."
+                         "Unrelated note about cooking pasta."
+                         "Deliberate practice builds deep skill quickly."
+                         "Completely different topic about astronomy.")))))))
+
+(ert-deftest orgwise-missing-buffer-renders-and-actions-work ()
+  (orgwise-with-temp-home
+    (let* ((file (orgwise-test-write
+                  "book.org"
+                  (concat "#+title: My Book\n\n"
+                          "* Chapter One\n"
+                          "[[hl:yellow][Vanished passage text.]][fn:: My margin note]\n"
+                          "[[hl:green][Remaining active passage.]]\n")))
+           (_ (orgwise-index))
+           (missing-id (plist-get (orgwise-test-find "Vanished passage text.") :id)))
+      (orgwise-grade missing-id 'good "2026-04-01")
+      ;; Remove the first highlight so it becomes missing.
+      (with-temp-file file
+        (insert (concat "#+title: My Book\n\n* Chapter One\n"
+                        "[[hl:green][Remaining active passage.]]\n")))
+      (orgwise-index)
+      (save-window-excursion
+        (orgwise-missing)
+        (with-current-buffer "*orgwise-missing*"
+          (should (derived-mode-p 'orgwise-missing-mode))
+          (let ((content (buffer-string)))
+            (should (string-match-p "Vanished passage text\\." content))
+            (should (string-match-p "My margin note" content))
+            (should (string-match-p "My Book" content))
+            (should (string-match-p "book\\.org" content))
+            (should (string-match-p "Chapter One" content))
+            (should (string-match-p "2026-04-02" content)))
+          ;; Position on the missing highlight and prune it.
+          (goto-char (point-min))
+          (search-forward "Vanished passage text.")
+          (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t)))
+            (orgwise-missing-prune-at-point))
+          (should (string-match-p "No missing highlights" (buffer-string))))))))
+
+(ert-deftest orgwise-auto-index-mode-indexes-only-saved-file ()
+  (orgwise-with-temp-home
+    (let* ((file-a (orgwise-test-write "a.org" "#+title: A\n\n[[hl:yellow][alpha one]]\n"))
+           (file-b (orgwise-test-write "b.org" "#+title: B\n\n[[hl:green][beta one]]\n"))
+           (extra-dir (expand-file-name "extra" root))
+           (extra-file (expand-file-name "extra.org" extra-dir))
+           (outside-file (expand-file-name "outside.org" extra-dir))
+           (excluded-file (orgwise-test-write ".git/ignored.org" "#+title: Ignored\n\n[[hl:blue][secret]]\n"))
+           (orgwise-files (list extra-file))
+           (hook-ran nil))
+      (make-directory extra-dir t)
+      (let ((coding-system-for-write 'utf-8-unix))
+        (write-region "#+title: Extra\n\n[[hl:aqua][extra one]]\n" nil extra-file nil 'silent)
+        (write-region "#+title: Outside\n\n[[hl:red][outside one]]\n" nil outside-file nil 'silent))
+      (orgwise-index)
+      (should (orgwise-test-find "alpha one"))
+      (should (orgwise-test-find "beta one"))
+      (should (orgwise-test-find "extra one"))
+      (should-not (orgwise-test-find "outside one"))
+      (should-not (orgwise-test-find "secret"))
+      ;; Modify file-b externally on disk so we can verify saving file-a
+      ;; does NOT scan or reparse untouched file-b.
+      (let ((coding-system-for-write 'utf-8-unix))
+        (write-region "#+title: B\n\n[[hl:green][beta one]]\n[[hl:blue][beta external]]\n"
+                      nil file-b nil 'silent))
+      (orgwise-auto-index-mode 1)
+      (unwind-protect
+          (progn
+            ;; Save file-a via a real buffer: should index alpha two, not run org-mode-hook, not scan file-b.
+            (let ((buf (find-file-noselect file-a)))
+              (unwind-protect
+                  (with-current-buffer buf
+                    (goto-char (point-max))
+                    (insert "[[hl:purple][alpha two]]\n")
+                    (let ((org-mode-hook (list (lambda () (setq hook-ran t)))))
+                      (save-buffer)))
+                (kill-buffer buf)))
+            (should-not hook-ran)
+            (should (orgwise-test-find "alpha two"))
+            (should-not (orgwise-test-find "beta external"))
+            ;; Save extra-file (in orgwise-files): should be indexed.
+            (let ((buf (find-file-noselect extra-file)))
+              (unwind-protect
+                  (with-current-buffer buf
+                    (goto-char (point-max))
+                    (insert "[[hl:orange][extra two]]\n")
+                    (save-buffer))
+                (kill-buffer buf)))
+            (should (orgwise-test-find "extra two"))
+            ;; Save outside-file and excluded-file: should NOT be indexed.
+            (dolist (f (list outside-file excluded-file))
+              (let ((buf (find-file-noselect f)))
+                (unwind-protect
+                    (with-current-buffer buf
+                      (goto-char (point-max))
+                      (insert "[[hl:yellow][never indexed]]\n")
+                      (save-buffer))
+                  (kill-buffer buf))))
+            (should-not (orgwise-test-find "never indexed")))
+        (orgwise-auto-index-mode -1)))))
+
+(ert-deftest orgwise-sync-freshness-detects-external-create-edit-delete ()
+  (orgwise-with-temp-home
+    (let ((file-a (orgwise-test-write "a.org" "#+title: A\n\n[[hl:yellow][alpha one]]\n"))
+          (file-b (orgwise-test-write "b.org" "#+title: B\n\n[[hl:green][beta one]]\n")))
+      (orgwise-test-write "unchanged.org" "#+title: U\n\n[[hl:aqua][steady one]]\n")
+      (orgwise-index)
+      ;; Externally edit a.org, create c.org, delete b.org.
+      (let ((coding-system-for-write 'utf-8-unix))
+        (write-region "#+title: A\n\n[[hl:yellow][alpha one]]\n[[hl:blue][alpha edited]]\n"
+                      nil file-a nil 'silent))
+      (orgwise-test-write "c.org" "#+title: C\n\n[[hl:purple][gamma new]]\n")
+      (delete-file file-b)
+      (let ((stats (orgwise-sync-freshness)))
+        (should (= (plist-get stats :parsed) 2))
+        (should (= (plist-get stats :new) 2))
+        (should (= (plist-get stats :missing) 1)))
+      (should (orgwise-test-find "alpha edited"))
+      (should (orgwise-test-find "gamma new"))
+      (should (orgwise-test-find "steady one"))
+      (should (plist-get (orgwise-test-find "beta one") :missing))
+      ;; Second sweep with no changes parses nothing.
+      (let ((stats2 (orgwise-sync-freshness)))
+        (should (= (plist-get stats2 :parsed) 0))
+        (should (= (plist-get stats2 :new) 0))
+        (should (= (plist-get stats2 :updated) 0))
+        (should (= (plist-get stats2 :missing) 0))))))
+
+(ert-deftest orgwise-sync-before-open-honored-by-review-and-browse ()
+  (orgwise-with-temp-home
+    (orgwise-test-write "a.org" "#+title: A\n\n[[hl:yellow][initial card]]\n")
+    (orgwise-index)
+    ;; External file for browse.
+    (orgwise-test-write "b.org" "#+title: B\n\n[[hl:green][external for browse]]\n")
+    (let ((orgwise-sync-before-open nil))
+      (orgwise-browse)
+      (when-let ((buf (get-buffer "*orgwise-browse*")))
+        (kill-buffer buf)))
+    (should-not (orgwise-test-find "external for browse"))
+    (let ((orgwise-sync-before-open t))
+      (orgwise-browse)
+      (unwind-protect
+          (with-current-buffer "*orgwise-browse*"
+            (should (string-match-p "external for browse" (buffer-string))))
+        (when-let ((buf (get-buffer "*orgwise-browse*")))
+          (kill-buffer buf))))
+    (should (orgwise-test-find "external for browse"))
+    ;; External file for review.
+    (orgwise-test-write "c.org" "#+title: C\n\n[[hl:purple][external for review]]\n")
+    (let ((orgwise-sync-before-open nil))
+      (orgwise-review)
+      (when-let ((buf (get-buffer "*orgwise-review*")))
+        (kill-buffer buf)))
+    (should-not (orgwise-test-find "external for review"))
+    (let ((orgwise-sync-before-open t))
+      (orgwise-review)
+      (when-let ((buf (get-buffer "*orgwise-review*")))
+        (kill-buffer buf)))
+    (should (orgwise-test-find "external for review"))))
+
+(ert-deftest orgwise-highlight-at-point-test ()
+  "Resolve highlights uniformly across Org, Review, Browse, Missing, and hooks."
+  (orgwise-with-temp-home
+    (let ((file (orgwise-test-write
+                 "notes.org"
+                 (concat "#+title: Synthesis Book\n"
+                         "#+author: Ada Lovelace\n\n"
+                         "* Chapter 1\n"
+                         "[[hl:yellow][indexed passage]][fn:: a note]\n"))))
+      (orgwise-index)
+      (let ((indexed (orgwise-test-find "indexed passage")))
+        (should indexed)
+        ;; 1. Live Org buffer (indexed highlight).
+        (with-current-buffer (find-file-noselect file)
+          (unwind-protect
+              (progn
+                (goto-char (point-min))
+                (search-forward "indexed passage")
+                (let ((hl (orgwise-highlight-at-point)))
+                  (should hl)
+                  (should (equal (plist-get hl :id) (plist-get indexed :id)))
+                  (should (equal (plist-get hl :text) "indexed passage"))
+                  (should (equal (plist-get hl :note) "a note"))))
+            (kill-buffer (current-buffer))))
+        ;; 2. Live Org buffer (unindexed highlight synthesized on the fly).
+        (let ((unindexed-file (orgwise-test-write
+                               "draft.org"
+                               "#+title: Draft\n\n[[hl:green][fresh passage]]\n")))
+          (with-current-buffer (find-file-noselect unindexed-file)
+            (unwind-protect
+                (progn
+                  (goto-char (point-min))
+                  (search-forward "fresh passage")
+                  (let ((hl (orgwise-highlight-at-point)))
+                    (should hl)
+                    (should (equal (plist-get hl :text) "fresh passage"))
+                    (should (equal (plist-get hl :color) "green"))
+                    (should (equal (plist-get hl :source-title) "Draft"))))
+              (kill-buffer (current-buffer)))))
+        ;; 3. Review mode.
+        (orgwise-review)
+        (unwind-protect
+            (with-current-buffer "*orgwise-review*"
+              (let ((hl (orgwise-highlight-at-point)))
+                (should hl)
+                (should (equal (plist-get hl :id) (plist-get indexed :id)))))
+          (when-let ((buf (get-buffer "*orgwise-review*")))
+            (kill-buffer buf)))
+        ;; 4. Browse mode.
+        (orgwise-browse)
+        (unwind-protect
+            (with-current-buffer "*orgwise-browse*"
+              (goto-char (point-min))
+              (search-forward "indexed passage")
+              (let ((hl (orgwise-highlight-at-point)))
+                (should hl)
+                (should (equal (plist-get hl :id) (plist-get indexed :id)))))
+          (when-let ((buf (get-buffer "*orgwise-browse*")))
+            (kill-buffer buf)))
+        ;; 5. Missing mode.
+        (orgwise-test-write "notes.org" "#+title: Synthesis Book\n\n* Chapter 1\n")
+        (orgwise-index)
+        (orgwise-missing)
+        (unwind-protect
+            (with-current-buffer "*orgwise-missing*"
+              (goto-char (point-min))
+              (search-forward "indexed passage")
+              (let ((hl (orgwise-highlight-at-point)))
+                (should hl)
+                (should (equal (plist-get hl :id) (plist-get indexed :id)))
+                (should (plist-get hl :missing))))
+          (when-let ((buf (get-buffer "*orgwise-missing*")))
+            (kill-buffer buf)))
+        ;; 6. Extensible buffer-local & hook dispatch.
+        (with-temp-buffer
+          (setq-local orgwise-highlight-at-point-function
+                      (lambda () '(:id "custom-1" :text "custom hl")))
+          (should (equal (plist-get (orgwise-highlight-at-point) :id)
+                         "custom-1")))
+        (with-temp-buffer
+          (let ((orgwise-highlight-at-point-functions
+                 (cons (lambda () '(:id "hook-1" :text "hook hl"))
+                       orgwise-highlight-at-point-functions)))
+            (should (equal (plist-get (orgwise-highlight-at-point) :id)
+                           "hook-1"))))))))
+
+(ert-deftest orgwise-actions-registry-and-transient-test ()
+  "Register custom Synthesis Actions and drive them via Transient and runner."
+  (orgwise-with-temp-home
+    (orgwise-test-write "a.org" "#+title: Source A\n\n[[hl:yellow][actionable idea]]\n")
+    (orgwise-index)
+    (let* ((hl (orgwise-test-find "actionable idea"))
+           (captured nil)
+           (custom-fn (lambda (item)
+                        (setq captured (plist-get item :text))
+                        :anki-ok))
+           (orgwise-actions
+            (append orgwise-actions
+                    (list (list "k" "Send to Anki" custom-fn "Custom")))))
+      ;; Transient prefix is defined.
+      (should (fboundp 'orgwise-act))
+      (should (get 'orgwise-act 'transient--prefix))
+      ;; Dynamic suffix generation includes built-in and custom actions.
+      (let ((suffixes (orgwise--action-transient-specs)))
+        (should (cl-some (lambda (spec)
+                           (and (equal (car spec) "k")
+                                (equal (cadr spec) "Send to Anki")))
+                         suffixes))
+        (should (cl-some (lambda (spec)
+                           (equal (car spec) "p"))
+                         suffixes)))
+      ;; Programmatic runner by key and by function.
+      (should (eq (orgwise-run-action "k" hl) :anki-ok))
+      (should (equal captured "actionable idea"))
+      (setq captured nil)
+      (should (eq (orgwise-run-action custom-fn hl) :anki-ok))
+      (should (equal captured "actionable idea")))))
+
+(ert-deftest orgwise-copy-citation-formats-test ()
+  "Format and copy highlight quotes with citations in org, markdown, and plain."
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "essay.org"
+     (concat "#+title: Deep Work\n"
+             "#+author: Cal Newport\n"
+             "#+source: https://example.com/deep-work\n\n"
+             "[[hl:yellow][Clarity about what matters]][fn:: key takeaway]\n"))
+    (orgwise-index)
+    (let ((hl (orgwise-test-find "Clarity about what matters"))
+          (kill-ring nil))
+      ;; Org format.
+      (let ((org-str (orgwise-copy-citation hl 'org)))
+        (should (string-match-p "#\\+begin_quote" org-str))
+        (should (string-match-p "Clarity about what matters" org-str))
+        (should (string-match-p "Cal Newport" org-str))
+        (should (string-match-p "https://example.com/deep-work" org-str))
+        (should (equal (car kill-ring) org-str)))
+      ;; Markdown format.
+      (let ((md-str (orgwise-copy-citation hl 'markdown)))
+        (should (string-match-p "^> Clarity about what matters" md-str))
+        (should (string-match-p "\\[Deep Work\\](https://example.com/deep-work)" md-str))
+        (should (equal (car kill-ring) md-str)))
+      ;; Plain text format.
+      (let ((plain-str (orgwise-copy-citation hl 'plain)))
+        (should (string-match-p "\"Clarity about what matters\"" plain-str))
+        (should (string-match-p "Cal Newport" plain-str))
+        (should (string-match-p "Deep Work" plain-str))
+        (should (equal (car kill-ring) plain-str))))))
+
+(ert-deftest orgwise-capture-todo-test ()
+  "Create TODOs via plain Org fallback and stubbed org-capture."
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "book.org"
+     "#+title: Systems Thinking\n\n* Chapter 2\n[[hl:orange][Build feedback loops]]\n")
+    (orgwise-index)
+    (let* ((hl (orgwise-test-find "Build feedback loops"))
+           (todo-file (expand-file-name "tasks.org" org-directory))
+           (orgwise-todo-file todo-file)
+           (orgwise-capture-template nil))
+      ;; Plain Org fallback appends a TODO heading.
+      (let ((result (orgwise-capture-todo hl)))
+        (should (equal result todo-file))
+        (should (file-exists-p todo-file))
+        (let ((body (with-temp-buffer
+                      (insert-file-contents todo-file)
+                      (buffer-string))))
+          (should (string-match-p "^\\* TODO Build feedback loops" body))
+          (should (string-match-p "Systems Thinking" body))))
+      ;; When orgwise-capture-template is set and org-capture is bound, delegate.
+      (let ((orgwise-capture-template "t")
+            (called nil))
+        (cl-letf (((symbol-function 'org-capture)
+                   (lambda (&optional _goto keys)
+                     (setq called keys)
+                     :captured)))
+          (should (eq (orgwise-capture-todo hl) :captured))
+          (should (equal called "t")))))))
+
+(ert-deftest orgwise-promote-plain-new-and-append-test ()
+  "Promote highlights to new and existing plain Org notes with ID backlinks."
+  (orgwise-with-temp-home
+    (let* ((src-file (orgwise-test-write
+                      "reading.org"
+                      (concat "#+title: Atomic Notes\n"
+                              "#+author: S. Ahrens\n\n"
+                              "* Slip-box\n"
+                              "[[hl:green][Write one idea per note]][fn:: core rule]\n")))
+           (notes-dir (expand-file-name "permanent" org-directory))
+           (orgwise-promote-backend 'plain)
+           (orgwise-promote-directory notes-dir)
+           (orgwise-promote-ensure-source-id t))
+      (orgwise-index)
+      (let* ((hl (orgwise-test-find "Write one idea per note"))
+             (id (plist-get hl :id))
+             (note-file (orgwise-promote hl "Evergreen Idea")))
+        (should (file-exists-p note-file))
+        ;; Source heading now has an :ID: property.
+        (let ((src-content (with-temp-buffer
+                             (insert-file-contents src-file)
+                             (buffer-string))))
+          (should (string-match-p ":ID:[ \t]+\\S-+" src-content)))
+        ;; Promoted note contains quote, note, and id: backlink.
+        (let ((note-content (with-temp-buffer
+                              (insert-file-contents note-file)
+                              (buffer-string))))
+          (should (string-match-p "Write one idea per note" note-content))
+          (should (string-match-p "core rule" note-content))
+          (should (string-match-p "\\[\\[id:" note-content)))
+        ;; Highlight stays active (unmuted) and records :promoted-to.
+        (let ((updated (orgwise-test-find "Write one idea per note")))
+          (should-not (plist-get updated :muted))
+          (should (plist-get updated :promoted-to))
+          (should (= 1 (length (plist-get updated :promoted-to)))))
+        ;; Journal event is path-free (does not leak machine-local temp root).
+        (let* ((jfile (orgwise-host-journal-file))
+               (jtext (with-temp-buffer
+                        (insert-file-contents jfile)
+                        (buffer-string))))
+          (should (string-match-p ":type promote" jtext))
+          (should-not (string-match-p (regexp-quote notes-dir) jtext)))
+        ;; Append into an existing note.
+        (let ((existing (expand-file-name "moc.org" notes-dir)))
+          (with-temp-file existing
+            (insert "#+title: Map of Content\n\n* Ideas\n"))
+          (orgwise-promote-append hl existing)
+          (let ((moc-content (with-temp-buffer
+                               (insert-file-contents existing)
+                               (buffer-string))))
+            (should (string-match-p "Write one idea per note" moc-content))))
+        ;; Replay from disk preserves both promotions and JSON exports promoted_to.
+        (orgwise--reset-state)
+        (let* ((replayed (orgwise-test-find "Write one idea per note"))
+               (json-file (expand-file-name "out.json" orgwise-directory)))
+          (should (equal (plist-get replayed :id) id))
+          (should (= 2 (length (plist-get replayed :promoted-to))))
+          (orgwise-export-json json-file)
+          (let* ((data (json-read-file json-file))
+                 (items (cdr (assoc 'highlights data)))
+                 (entry (aref items 0))
+                 (promos (cdr (assoc 'promoted_to entry))))
+            (should (= 2 (length promos)))))))))
+
+(ert-deftest orgwise-promote-no-source-id-test ()
+  "When orgwise-promote-ensure-source-id is nil, leave source untouched."
+  (orgwise-with-temp-home
+    (let* ((initial (concat "#+title: Untouched Source\n"
+                            "#+source: https://example.com/untouched\n\n"
+                            "* Section\n"
+                            "[[hl:yellow][Do not mutate my heading]]\n"))
+           (src-file (orgwise-test-write "untouched.org" initial))
+           (notes-dir (expand-file-name "permanent" org-directory))
+           (orgwise-promote-backend 'plain)
+           (orgwise-promote-directory notes-dir)
+           (orgwise-promote-ensure-source-id nil))
+      (orgwise-index)
+      (let* ((hl (orgwise-test-find "Do not mutate my heading"))
+             (note-file (orgwise-promote hl "Clean Backlink")))
+        (should (file-exists-p note-file))
+        ;; Source file is byte-for-byte unchanged (no :ID: drawer injected).
+        (should (equal initial
+                       (with-temp-buffer
+                         (insert-file-contents src-file)
+                         (buffer-string))))
+        ;; Promoted note uses URL or file: backlink instead of id:.
+        (let ((note-content (with-temp-buffer
+                              (insert-file-contents note-file)
+                              (buffer-string))))
+          (should-not (string-match-p "\\[\\[id:" note-content))
+          (should (string-match-p "https://example.com/untouched" note-content)))))))
+
+(ert-deftest orgwise-promote-backend-detection-test ()
+  "Auto-detect org-roam, denote, and plain backends with stubbed packages."
+  (orgwise-with-temp-home
+    (orgwise-test-write "s.org" "#+title: S\n\n[[hl:blue][Backend test]]\n")
+    (orgwise-index)
+    (let ((hl (orgwise-test-find "Backend test"))
+          (orgwise-promote-backend 'auto)
+          (orgwise-promote-ensure-source-id nil))
+      ;; Default (neither org-roam nor denote loaded).
+      (cl-letf (((symbol-function 'org-roam-capture-) nil)
+                ((symbol-function 'denote) nil))
+        (fmakunbound 'org-roam-capture-)
+        (fmakunbound 'denote)
+        (should (eq (orgwise-detect-promote-backend) 'plain)))
+      ;; Stubbed org-roam.
+      (let ((roam-called nil))
+        (cl-letf (((symbol-function 'org-roam-capture-)
+                   (lambda (&rest args)
+                     (setq roam-called args)
+                     "roam:node-123")))
+          (should (eq (orgwise-detect-promote-backend) 'org-roam))
+          (orgwise-promote hl "Roam Note")
+          (should roam-called)
+          (should (member "roam:Roam Note"
+                          (plist-get (orgwise-test-find "Backend test")
+                                     :promoted-to)))))
+      ;; Stubbed denote (when org-roam is absent).
+      (let ((denote-called nil))
+        (cl-letf (((symbol-function 'denote)
+                   (lambda (title &rest _args)
+                     (setq denote-called title)
+                     (let ((f (expand-file-name "20261205T000000--denote-note.org"
+                                                org-directory)))
+                       (with-temp-file f (insert (format "#+title: %s\n" title)))
+                       f))))
+          (should (eq (orgwise-detect-promote-backend) 'denote))
+          (orgwise-promote hl "Denote Note")
+          (should (equal denote-called "Denote Note"))
+          (should (member "denote:Denote Note"
+                          (plist-get (orgwise-test-find "Backend test")
+                                     :promoted-to))))))))
+
+(ert-deftest orgwise-sources-list-groups-by-source-key ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "readings.org"
+     (concat
+      "#+title: Shared Readings\n\n"
+      "* First Article\n"
+      ":PROPERTIES:\n"
+      ":URL: https://example.com/first\n"
+      ":AUTHOR: Alice\n"
+      ":SITE: Example\n"
+      ":END:\n"
+      "Paragraph one [[hl:yellow][First passage]]\n"
+      "Paragraph two [[hl:green][Second passage]][fn:: Key insight]\n\n"
+      "* Second Article\n"
+      ":PROPERTIES:\n"
+      ":URL: https://example.com/second\n"
+      ":AUTHOR: Bob\n"
+      ":END:\n"
+      "Only [[hl:blue][Other passage]]\n"))
+    (orgwise-index)
+    (let* ((sources (orgwise-sources-list "2026-12-05"))
+           (s1 (cl-find "https://example.com/first" sources
+                        :key (lambda (s) (plist-get s :source-key))
+                        :test #'equal))
+           (s2 (cl-find "https://example.com/second" sources
+                        :key (lambda (s) (plist-get s :source-key))
+                        :test #'equal)))
+      (should (= (length sources) 2))
+      (should s1)
+      (should s2)
+      (should (equal (plist-get s1 :title) "First Article"))
+      (should (equal (plist-get s1 :author) "Alice"))
+      (should (equal (plist-get s1 :site) "Example"))
+      (should (equal (plist-get s1 :source-url) "https://example.com/first"))
+      (should (= (plist-get s1 :count) 2))
+      (should (= (plist-get s1 :due) 2))
+      (should (eq (plist-get s1 :tuning) 'normal))
+      (should (equal (mapcar (lambda (h) (plist-get h :text))
+                             (plist-get s1 :highlights))
+                     '("First passage" "Second passage")))
+      (should (equal (plist-get s2 :title) "Second Article"))
+      (should (= (plist-get s2 :count) 1)))))
+
+(ert-deftest orgwise-sources-buffer-and-tuning-persistence ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "readings.org"
+     (concat
+      "* Alpha Book\n"
+      ":PROPERTIES:\n"
+      ":URL: https://example.com/alpha\n"
+      ":AUTHOR: Ada\n"
+      ":END:\n"
+      "[[hl:yellow][Alpha one]]\n"
+      "[[hl:green][Alpha two]]\n\n"
+      "* Beta Essay\n"
+      ":PROPERTIES:\n"
+      ":URL: https://example.com/beta\n"
+      ":SITE: Substack\n"
+      ":END:\n"
+      "[[hl:blue][Beta one]]\n"))
+    (orgwise-index)
+    (let ((buf (orgwise-sources)))
+      (unwind-protect
+          (with-current-buffer buf
+            (should (derived-mode-p 'orgwise-sources-mode))
+            (should (string-match-p "Alpha Book" (buffer-string)))
+            (should (string-match-p "Ada" (buffer-string)))
+            (should (string-match-p "Beta Essay" (buffer-string)))
+            (should (string-match-p "Substack" (buffer-string)))
+            ;; Tune Alpha Book to 'more and verify buffer & persistence.
+            (goto-char (point-min))
+            (search-forward "Alpha Book")
+            (beginning-of-line)
+            (orgwise-sources-tune 'more)
+            (should (eq (orgwise-tuning-level 'source "https://example.com/alpha") 'more))
+            (should (string-match-p "more" (buffer-string))))
+        (when (buffer-live-p buf) (kill-buffer buf))))
+    ;; Reset and reload from journal to confirm persistence.
+    (orgwise--reset-state)
+    (let ((s (cl-find "https://example.com/alpha" (orgwise-sources-list)
+                      :key (lambda (x) (plist-get x :source-key))
+                      :test #'equal)))
+      (should (eq (plist-get s :tuning) 'more)))))
+
+(ert-deftest orgwise-source-view-reading-order-and-at-point ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "book.org"
+     (concat
+      "#+title: Deep Work\n"
+      "#+author: Cal Newport\n"
+      "#+filetags: :focus:\n\n"
+      "* Chapter 1\n"
+      ":PROPERTIES:\n"
+      ":URL: https://example.com/deep-work\n"
+      ":SITE: Book\n"
+      ":END:\n"
+      "First [[hl:green][Deep work is valuable]][fn:: Core thesis]\n"
+      "Second [[hl:orange][Schedule every minute]]\n"))
+    (orgwise-index)
+    (let ((h1 (orgwise-test-find "Deep work is valuable")))
+      (orgwise-promote h1 "Deep Work Thesis"))
+    (let ((buf (orgwise-source-view "https://example.com/deep-work")))
+      (unwind-protect
+          (with-current-buffer buf
+            (should (derived-mode-p 'orgwise-source-view-mode))
+            (let ((content (buffer-string)))
+              (should (string-match-p "Deep Work" content))
+              (should (string-match-p "Cal Newport" content))
+              (should (string-match-p "https://example.com/deep-work" content))
+              (should (string-match-p "green (Idea)" content))
+              (should (string-match-p "Core thesis" content))
+              (should (string-match-p "plain:" content))
+              (should (string-match-p "focus" content))
+              ;; Reading order: first highlight precedes second highlight.
+              (should (< (string-match "Deep work is valuable" content)
+                         (string-match "Schedule every minute" content))))
+            ;; orgwise-highlight-at-point resolves highlight at point.
+            (goto-char (point-min))
+            (search-forward "Deep work is valuable")
+            (let ((at-pt (orgwise-highlight-at-point)))
+              (should at-pt)
+              (should (equal (plist-get at-pt :text) "Deep work is valuable")))
+            ;; Next highlight moves to the second highlight.
+            (orgwise-source-view-next)
+            (let ((at-pt2 (orgwise-highlight-at-point)))
+              (should at-pt2)
+              (should (equal (plist-get at-pt2 :text) "Schedule every minute")))
+            ;; Source tuning from reading view updates tuning.
+            (orgwise-source-view-tune 'less)
+            (should (eq (orgwise-tuning-level 'source "https://example.com/deep-work")
+                        'less))
+            (should (string-match-p "less" (buffer-string))))
+        (when (buffer-live-p buf) (kill-buffer buf))))))
+
+(ert-deftest orgwise-source-export-org-and-markdown ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "essay.org"
+     (concat
+      "* Craft of Code\n"
+      ":PROPERTIES:\n"
+      ":URL: https://example.com/craft\n"
+      ":AUTHOR: Grace\n"
+      ":SITE: Journal\n"
+      ":END:\n"
+      "[[hl:green][Simplicity scales]][fn:: Keep interfaces deep]\n"
+      "[[hl:yellow][Read before writing]]\n"))
+    (orgwise-index)
+    (let* ((key "https://example.com/craft")
+           (org-str (orgwise-format-source-summary key 'org))
+           (md-str (orgwise-format-source-summary key 'markdown)))
+      ;; Org summary contains title, metadata, highlights in order, and note.
+      (should (string-match-p "#\\+title: Craft of Code" org-str))
+      (should (string-match-p "Grace" org-str))
+      (should (string-match-p "https://example.com/craft" org-str))
+      (should (string-match-p "Simplicity scales" org-str))
+      (should (string-match-p "Keep interfaces deep" org-str))
+      (should (< (string-match "Simplicity scales" org-str)
+                 (string-match "Read before writing" org-str)))
+      ;; Markdown summary contains heading, metadata, highlights in order, and note.
+      (should (string-match-p "^# Craft of Code" md-str))
+      (should (string-match-p "Grace" md-str))
+      (should (string-match-p "https://example.com/craft" md-str))
+      (should (string-match-p "> Simplicity scales" md-str))
+      (should (string-match-p "Keep interfaces deep" md-str))
+      (should (< (string-match "Simplicity scales" md-str)
+                 (string-match "Read before writing" md-str)))
+      ;; File export writes exact formatted summary.
+      (let ((org-out (expand-file-name "summary.org" orgwise-directory))
+            (md-out (expand-file-name "summary.md" orgwise-directory)))
+        (orgwise-export-source key 'org org-out)
+        (orgwise-export-source key 'markdown md-out)
+        (should (equal (with-temp-buffer
+                         (insert-file-contents org-out)
+                         (buffer-string))
+                       org-str))
+        (should (equal (with-temp-buffer
+                         (insert-file-contents md-out)
+                         (buffer-string))
+                       md-str)))
+      ;; Buffer export returns a live buffer with the summary.
+      (let ((buf (orgwise-export-source key 'markdown)))
+        (unwind-protect
+            (with-current-buffer buf
+              (should (equal (buffer-string) md-str)))
+          (when (buffer-live-p buf) (kill-buffer buf)))))))
+
+(ert-deftest orgwise-review-resurfacing-feedback-and-previews ()
+  (orgwise-with-temp-home
+    (let ((orgwise-now-function (lambda () (encode-time 0 0 12 20 6 2026 t))))
+      (orgwise-test-write
+       "resurface.org"
+       (concat "#+title: Resurfacing Book\n\n"
+               "* Notes\n"
+               "[[hl:green][First idea to keep.]]\n"
+               "[[hl:blue][Second idea to see sooner.]]\n"
+               "[[hl:yellow][Third idea to see less.]]\n"))
+      (orgwise-index)
+      (let* ((hl1 (orgwise-test-find "First idea to keep."))
+             (id1 (plist-get hl1 :id)))
+        ;; Give hl1 a prior review so Keep/Sooner/Less previews differ and reflect tuning.
+        (orgwise-grade id1 'good "2026-06-01")
+        (orgwise-grade id1 'good "2026-06-02")
+        ;; Tune green to 'less (2.0x multiplier) so previews incorporate Frequency Tuning.
+        (orgwise-tune 'color "green" 'less)
+        (unwind-protect
+            (progn
+              (orgwise-review)
+              (with-current-buffer "*orgwise-review*"
+                (let ((text (buffer-string)))
+                  ;; Resurfacing Feedback labels present; Anki jargon absent.
+                  (should (string-match-p "Keep" text))
+                  (should (string-match-p "Sooner" text))
+                  (should (string-match-p "Less" text))
+                  (should (string-match-p "Mute" text))
+                  (should (string-match-p "Skip" text))
+                  (should-not (string-match-p "\\bAgain\\b\\|\\bHard\\b\\|\\bGood\\b\\|\\bEasy\\b" text))
+                  (should-not (string-match-p "\\bEF\\b\\|\\breps\\b\\|\\blapses\\b" text))
+                  ;; Colour Role label shown.
+                  (should (string-match-p "Idea" text))
+                  ;; Next-due interval previews reflect tuning (hl1 interval=6, good*2.5=15, *2.0=30 -> 1mo).
+                  (should (string-match-p "Keep (1mo)" text)))
+                ;; Press Keep (good) on hl1, Sooner (hard) on hl2, Less (easy) on hl3.
+                (orgwise-review-good)
+                (should (= (plist-get (orgwise-test-find "First idea to keep.") :interval) 30))
+                (orgwise-review-hard)
+                (should (= (plist-get (orgwise-test-find "Second idea to see sooner.") :repetitions) 1))
+                (orgwise-review-easy)
+                (should (= (plist-get (orgwise-test-find "Third idea to see less.") :repetitions) 1))))
+          (when-let ((buf (get-buffer "*orgwise-review*")))
+            (kill-buffer buf)))))))
+
+(ert-deftest orgwise-review-session-undo-roundtrip ()
+  (orgwise-with-temp-home
+    (let ((orgwise-now-function (lambda () (encode-time 0 0 12 20 6 2026 t))))
+      (orgwise-test-write
+       "undo.org"
+       (concat "#+title: Undo Book\n\n"
+               "* Notes\n"
+               "[[hl:yellow][Card one.]]\n"
+               "[[hl:yellow][Card two.]]\n"))
+      (orgwise-index)
+      (unwind-protect
+          (progn
+            (orgwise-review)
+            (with-current-buffer "*orgwise-review*"
+              (let ((first-id orgwise-review--id))
+                ;; 1. Keep (grade good) -> advances, then Undo restores card and appends undo event.
+                (orgwise-review-good)
+                (should-not (equal orgwise-review--id first-id))
+                (should (= (plist-get (orgwise--public first-id) :repetitions) 1))
+                (orgwise-review-undo)
+                (should (equal orgwise-review--id first-id))
+                (should (= (plist-get (orgwise--public first-id) :repetitions) 0))
+                (should (= orgwise-review--done 0))
+                ;; 2. Mute -> advances, then Undo unmutes and restores card.
+                (orgwise-review-discard)
+                (should (plist-get (orgwise--public first-id) :muted))
+                (orgwise-review-undo)
+                (should (equal orgwise-review--id first-id))
+                (should-not (plist-get (orgwise--public first-id) :muted))
+                ;; 3. Skip -> advances without journal event, Undo restores card.
+                (orgwise-review-skip)
+                (should-not (equal orgwise-review--id first-id))
+                (orgwise-review-undo)
+                (should (equal orgwise-review--id first-id))
+                ;; Verify compensating undo events were persisted in journal.
+                (let ((events (orgwise--read-all-events)))
+                  (should (>= (cl-count-if (lambda (e) (eq (plist-get e :type) 'undo))
+                                           events)
+                              2))))))
+        (when-let ((buf (get-buffer "*orgwise-review*")))
+          (kill-buffer buf))))))
+
+(ert-deftest orgwise-review-live-context-toggle ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "context.org"
+     (concat "#+title: Deep Essay\n\n"
+             "* Chapter One\n\n"
+             "Preceding paragraph alpha with unique setup text.\n\n"
+             "Here is [[hl:yellow][the core sentence]] in the middle.\n\n"
+             "Following paragraph omega with unique conclusion text.\n"))
+    (orgwise-index)
+    (let* ((hl (orgwise-test-find "the core sentence"))
+           (live (orgwise-live-context hl 1)))
+      (should (string-match-p "Preceding paragraph alpha" live))
+      (should (string-match-p "Following paragraph omega" live))
+      (unwind-protect
+          (progn
+            (orgwise-review)
+            (with-current-buffer "*orgwise-review*"
+              (should-not (string-match-p "Context (expanded)" (buffer-string)))
+              (orgwise-review-toggle-context)
+              (let ((expanded (buffer-string)))
+                (should (string-match-p "Context (expanded)" expanded))
+                (should (string-match-p "Preceding paragraph alpha" expanded))
+                (should (string-match-p "Following paragraph omega" expanded)))
+              (orgwise-review-toggle-context)
+              (should-not (string-match-p "Context (expanded)" (buffer-string)))))
+        (when-let ((buf (get-buffer "*orgwise-review*")))
+          (kill-buffer buf))))))
+
+(ert-deftest orgwise-review-scoped-sessions ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "book-a.org"
+     (concat "#+title: Book Alpha\n"
+             "#+filetags: :alpha:\n\n"
+             "* Ch1\n"
+             "[[hl:green][Alpha green idea.]]\n"
+             "[[hl:yellow][Alpha yellow passage.]]\n"))
+    (orgwise-test-write
+     "book-b.org"
+     (concat "#+title: Book Beta\n"
+             "#+filetags: :beta:\n\n"
+             "* Ch1\n"
+             "[[hl:green][Beta green idea.]]\n"))
+    (orgwise-index)
+    (let* ((hl-ag (orgwise-test-find "Alpha green idea."))
+           (hl-ay (orgwise-test-find "Alpha yellow passage."))
+           (hl-bg (orgwise-test-find "Beta green idea."))
+           (sk-a (plist-get hl-ag :source-key)))
+      ;; Filter by :source-key
+      (should (= (length (orgwise-review-queue nil (list :source-key sk-a))) 2))
+      ;; Filter by :color
+      (should (= (length (orgwise-review-queue nil (list :color "green"))) 2))
+      ;; Filter by :tag
+      (should (equal (orgwise-review-queue nil (list :tag "beta"))
+                     (list (plist-get hl-bg :id))))
+      ;; Filter by :ids and :limit
+      (should (equal (orgwise-review-queue
+                      nil (list :ids (list (plist-get hl-bg :id)
+                                           (plist-get hl-ay :id))
+                                :limit 1))
+                     (list (plist-get hl-bg :id))))
+      ;; Opening scoped review shows scope in header and queues only matching cards.
+      (unwind-protect
+          (progn
+            (orgwise-review (list :color "green" :tag "alpha"))
+            (with-current-buffer "*orgwise-review*"
+              (should (equal orgwise-review--queue (list (plist-get hl-ag :id))))
+              (let ((text (buffer-string)))
+                (should (string-match-p "Alpha green idea" text))
+                (should (string-match-p "green" text))
+                (should (string-match-p "alpha" text)))))
+        (when-let ((buf (get-buffer "*orgwise-review*")))
+          (kill-buffer buf))))))
+
+(ert-deftest orgwise-review-tag-editing-and-undo ()
+  (orgwise-with-temp-home
+    (let ((file (orgwise-test-write
+                 "tagged.org"
+                 (concat "#+title: Tagged Book\n"
+                         "#+filetags: :vault_tag:\n\n"
+                         "* Chapter :chap_tag:\n"
+                         "[[hl:yellow][A tagged highlight.]]\n"))))
+      (orgwise-index)
+      (let* ((hl (orgwise-test-find "A tagged highlight."))
+             (id (plist-get hl :id))
+             (orig-contents (with-temp-buffer
+                              (insert-file-contents file)
+                              (buffer-string))))
+        ;; orgwise-all-tags includes vault Org tags.
+        (should (member "vault_tag" (orgwise-all-tags)))
+        (should (member "chap_tag" (orgwise-all-tags)))
+        ;; orgwise-set-review-tags computes add/remove diff and returns event IDs.
+        (let ((eids1 (orgwise-set-review-tags id '("focus" "evergreen"))))
+          (should (= (length eids1) 2))
+          (should (equal (sort (copy-sequence (plist-get (orgwise--public id) :review-tags))
+                               #'string-lessp)
+                         '("evergreen" "focus")))
+          ;; Replace "focus" with "project" -> 1 add + 1 remove = 2 events.
+          (let ((eids2 (orgwise-set-review-tags id '("evergreen" "project"))))
+            (should (= (length eids2) 2))
+            (should (equal (sort (copy-sequence (plist-get (orgwise--public id) :review-tags))
+                                 #'string-lessp)
+                           '("evergreen" "project")))))
+        ;; Org file was never mutated.
+        (should (equal (with-temp-buffer
+                         (insert-file-contents file)
+                         (buffer-string))
+                       orig-contents))
+        ;; In *orgwise-review*, `t' uses orgwise-edit-tags, displays read-only Org tags,
+        ;; and Undo reverses the whole tag diff.
+        (unwind-protect
+            (progn
+              (orgwise-review)
+              (with-current-buffer "*orgwise-review*"
+                (let ((text (buffer-string)))
+                  (should (string-match-p "Org tags" text))
+                  (should (string-match-p "vault_tag" text)))
+                (cl-letf (((symbol-function 'completing-read-multiple)
+                           (lambda (prompt &rest _args)
+                             (should (string-match-p "vault_tag" prompt))
+                             '("evergreen" "newtag"))))
+                  (orgwise-review-tag))
+                (should (member "newtag" (plist-get (orgwise--public id) :review-tags)))
+                (should-not (member "project" (plist-get (orgwise--public id) :review-tags)))
+                ;; Undo reverses both the add and remove in one press.
+                (orgwise-review-undo)
+                (should-not (member "newtag" (plist-get (orgwise--public id) :review-tags)))
+                (should (member "project" (plist-get (orgwise--public id) :review-tags)))))
+          (when-let ((buf (get-buffer "*orgwise-review*")))
+            (kill-buffer buf)))))))
+
+(ert-deftest orgwise-review-promotion-and-recolor-integration ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "synth.org"
+     (concat "#+title: Synthesis Book\n\n"
+             "* Notes\n"
+             "[[hl:yellow][Highlight to promote and recolour.]]\n"))
+    (orgwise-index)
+    (let* ((hl (orgwise-test-find "Highlight to promote and recolour."))
+           (orgwise-promote-backend 'plain)
+           (orgwise-promote-ensure-source-id nil))
+      (orgwise-promote hl "Permanent Idea")
+      (unwind-protect
+          (progn
+            (orgwise-review)
+            (with-current-buffer "*orgwise-review*"
+              (should (string-match-p "Promoted → plain:" (buffer-string)))
+              (orgwise-review-recolor "green")
+              (should (equal (plist-get (orgwise-test-find
+                                         "Highlight to promote and recolour.")
+                                        :color)
+                             "green"))
+              (should (string-match-p "Idea" (buffer-string)))))
+        (when-let ((buf (get-buffer "*orgwise-review*")))
+          (kill-buffer buf))))))
+
+(ert-deftest orgwise-browse-live-preview-pane-and-toggle ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "preview.org"
+     (concat "#+title: Deep Systems\n"
+             "#+author: Ada Lovelace\n"
+             "#+filetags: :systems:\n\n"
+             "* Architecture :design:\n"
+             ":PROPERTIES:\n:URL: https://example.com/deep\n:END:\n"
+             "[[hl:green][First highlight with a very long passage for preview testing.]][fn:: Key insight]\n\n"
+             "[[hl:orange][Second highlight about actionable steps.]]\n"))
+    (orgwise-index)
+    (let* ((hl1 (orgwise-test-find "First highlight with a very long passage for preview testing."))
+           (hl2 (orgwise-test-find "Second highlight about actionable steps."))
+           (id1 (plist-get hl1 :id))
+           (orgwise-promote-backend 'plain)
+           (orgwise-promote-ensure-source-id nil))
+      (orgwise-add-tag id1 "curated")
+      (orgwise-promote hl1 "Deep Note")
+      (should (boundp 'orgwise-browse-preview))
+      (should orgwise-browse-preview)
+      (unwind-protect
+          (progn
+            (orgwise-browse)
+            (with-current-buffer "*orgwise-browse*"
+              ;; Move to row for id1 explicitly to be sort-order independent.
+              (goto-char (point-min))
+              (while (and (not (eobp))
+                          (not (equal (tabulated-list-get-id) id1)))
+                (forward-line 1))
+              (run-hooks 'post-command-hook)
+              (let ((pbuf (get-buffer "*orgwise-browse-preview*")))
+                (should (buffer-live-p pbuf))
+                (let ((txt (with-current-buffer pbuf (buffer-string))))
+                  (should (string-match-p "First highlight with a very long passage" txt))
+                  (should (string-match-p "Key insight" txt))
+                  (should (string-match-p "green (Idea)" txt))
+                  (should (string-match-p "Source: Architecture" txt))
+                  (should (string-match-p "Ada Lovelace" txt))
+                  (should (string-match-p "https://example.com/deep" txt))
+                  (should (string-match-p "plain:" txt))
+                  (should (string-match-p "Org tags:.*systems" txt))
+                  (should (string-match-p "Review tags:.*curated" txt))
+                  (should (string-match-p "Schedule:" txt))))
+              ;; Move to hl2 and verify preview updates.
+              (goto-char (point-min))
+              (while (and (not (eobp))
+                          (not (equal (tabulated-list-get-id) (plist-get hl2 :id))))
+                (forward-line 1))
+              (run-hooks 'post-command-hook)
+              (let ((txt (with-current-buffer "*orgwise-browse-preview*"
+                           (buffer-string))))
+                (should (string-match-p "Second highlight about actionable steps" txt))
+                (should (string-match-p "orange (Action)" txt)))
+              ;; Toggle preview off and back on.
+              (orgwise-browse-toggle-preview)
+              (should-not (get-buffer-window "*orgwise-browse-preview*"))
+              (orgwise-browse-toggle-preview)
+              (should (buffer-live-p (get-buffer "*orgwise-browse-preview*")))))
+        (when-let ((buf (get-buffer "*orgwise-browse*")))
+          (kill-buffer buf))
+        (when-let ((pbuf (get-buffer "*orgwise-browse-preview*")))
+          (kill-buffer pbuf))))))
+
+(ert-deftest orgwise-browse-marking-and-bulk-actions ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "bulk.org"
+     (concat "#+title: Bulk Book\n\n"
+             "* Chapter 1\n"
+             "[[hl:yellow][Bulk highlight one.]][fn:: Note one]\n\n"
+             "[[hl:green][Bulk highlight two.]]\n\n"
+             "[[hl:blue][Bulk highlight three.]]\n"))
+    (orgwise-index)
+    (let* ((hl1 (orgwise-test-find "Bulk highlight one."))
+           (hl2 (orgwise-test-find "Bulk highlight two."))
+           (hl3 (orgwise-test-find "Bulk highlight three."))
+           (id1 (plist-get hl1 :id))
+           (id2 (plist-get hl2 :id))
+           (id3 (plist-get hl3 :id))
+           (orgwise-browse-preview nil))
+      (unwind-protect
+          (progn
+            (orgwise-browse)
+            (with-current-buffer "*orgwise-browse*"
+              ;; Mark all, then unmark all.
+              (orgwise-browse-mark-all)
+              (should (= (hash-table-count orgwise-browse--marked) 3))
+              (orgwise-browse-unmark-all)
+              (should (= (hash-table-count orgwise-browse--marked) 0))
+              ;; Mark id1 and id2 specifically.
+              (dolist (target (list id1 id2))
+                (goto-char (point-min))
+                (while (and (not (eobp))
+                            (not (equal (tabulated-list-get-id) target)))
+                  (forward-line 1))
+                (orgwise-browse-mark))
+              (should (= (hash-table-count orgwise-browse--marked) 2))
+              (should (gethash id1 orgwise-browse--marked))
+              (should (gethash id2 orgwise-browse--marked))
+              (should-not (gethash id3 orgwise-browse--marked))
+              ;; Bulk add & remove Review Tags.
+              (orgwise-browse-bulk-add-tag "batch")
+              (should (member "batch" (plist-get (orgwise--public id1) :review-tags)))
+              (should (member "batch" (plist-get (orgwise--public id2) :review-tags)))
+              (should-not (member "batch" (plist-get (orgwise--public id3) :review-tags)))
+              (orgwise-browse-bulk-remove-tag "batch")
+              (should-not (member "batch" (plist-get (orgwise--public id1) :review-tags)))
+              (should-not (member "batch" (plist-get (orgwise--public id2) :review-tags)))
+              ;; Bulk export (Org, Markdown, JSON).
+              (let ((org-out (expand-file-name "bulk.org-export" (orgwise-store-directory)))
+                    (md-out (expand-file-name "bulk.md-export" (orgwise-store-directory)))
+                    (json-out (expand-file-name "bulk.json-export" (orgwise-store-directory))))
+                (orgwise-browse-bulk-export 'org org-out)
+                (orgwise-browse-bulk-export 'markdown md-out)
+                (orgwise-browse-bulk-export 'json json-out)
+                (let ((org-txt (with-temp-buffer (insert-file-contents org-out) (buffer-string)))
+                      (md-txt (with-temp-buffer (insert-file-contents md-out) (buffer-string)))
+                      (json-data (json-read-file json-out)))
+                  (should (string-match-p "Bulk highlight one" org-txt))
+                  (should (string-match-p "Bulk highlight two" org-txt))
+                  (should-not (string-match-p "Bulk highlight three" org-txt))
+                  (should (string-match-p "Bulk highlight one" md-txt))
+                  (should (string-match-p "Bulk highlight two" md-txt))
+                  (should (= (length (alist-get 'highlights json-data)) 2))))
+              ;; Bulk launch scoped review.
+              (orgwise-browse-review-marked)
+              (with-current-buffer "*orgwise-review*"
+                (let ((ids (plist-get orgwise-review--scope :ids)))
+                  (should (= (length ids) 2))
+                  (should (member id1 ids))
+                  (should (member id2 ids))))
+              ;; Bulk launch scoped digest (stubbing orgwise-digest when bound).
+              (with-current-buffer "*orgwise-browse*"
+                (let (digest-scope)
+                  (cl-letf (((symbol-function 'orgwise-digest)
+                             (lambda (&optional scope) (setq digest-scope scope))))
+                    (orgwise-browse-digest-marked))
+                  (should (= (length (plist-get digest-scope :ids)) 2)))
+                ;; Bulk mute & bulk unmute.
+                (orgwise-browse-bulk-mute)
+                (should (plist-get (orgwise--public id1) :muted))
+                (should (plist-get (orgwise--public id2) :muted))
+                (should-not (plist-get (orgwise--public id3) :muted))
+                (orgwise-browse-toggle-muted)
+                (dolist (target (list id1 id2))
+                  (goto-char (point-min))
+                  (while (and (not (eobp))
+                              (not (equal (tabulated-list-get-id) target)))
+                    (forward-line 1))
+                  (orgwise-browse-mark))
+                (orgwise-browse-bulk-unmute)
+                (should-not (plist-get (orgwise--public id1) :muted))
+                (should-not (plist-get (orgwise--public id2) :muted)))))
+        (dolist (name '("*orgwise-browse*" "*orgwise-browse-preview*" "*orgwise-review*"))
+          (when-let ((buf (get-buffer name)))
+            (kill-buffer buf)))))))
+
+(ert-deftest orgwise-browse-single-row-actions-and-at-point ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "single.org"
+     (concat "#+title: Single Row\n\n"
+             "* Notes\n"
+             "[[hl:yellow][Single row highlight text.]]\n"))
+    (orgwise-index)
+    (let ((orgwise-browse-preview nil))
+      (unwind-protect
+          (progn
+            (orgwise-browse)
+            (with-current-buffer "*orgwise-browse*"
+              (goto-char (point-min))
+              ;; Verify keymap bindings.
+              (should (eq (lookup-key orgwise-browse-mode-map (kbd "t")) #'orgwise-browse-tag))
+              (should (eq (lookup-key orgwise-browse-mode-map (kbd "n")) #'orgwise-browse-edit-note))
+              (should (eq (lookup-key orgwise-browse-mode-map (kbd "c")) #'orgwise-browse-recolor))
+              (should (eq (lookup-key orgwise-browse-mode-map (kbd "C")) #'orgwise-browse-filter-color))
+              (should (eq (lookup-key orgwise-browse-mode-map (kbd ".")) #'orgwise-act))
+              (should (eq (lookup-key orgwise-browse-mode-map (kbd "a")) #'orgwise-act))
+              ;; Verify orgwise-highlight-at-point resolves cleanly.
+              (let ((hl (orgwise-highlight-at-point)))
+                (should hl)
+                (should (equal (plist-get hl :text) "Single row highlight text.")))
+              ;; Verify single-row recolour (c).
+              (orgwise-browse-recolor "green")
+              (should (equal (plist-get (orgwise-highlight-at-point) :color) "green"))
+              ;; Verify unified Review Tag editing (t).
+              (cl-letf (((symbol-function 'completing-read-multiple)
+                         (lambda (&rest _) '("alpha" "beta"))))
+                (orgwise-browse-tag))
+              (let ((tags (plist-get (orgwise-highlight-at-point) :review-tags)))
+                (should (member "alpha" tags))
+                (should (member "beta" tags)))))
+        (when-let ((buf (get-buffer "*orgwise-browse*")))
+          (kill-buffer buf))))))
+
+(ert-deftest orgwise-search-consult-live-preview-and-fallback ()
+  (orgwise-with-temp-home
+    (let ((file (orgwise-test-write
+                 "consult.org"
+                 (concat "#+title: Consult Book\n\n"
+                         "* Ideas\n"
+                         "[[hl:green][Consult preview target highlight.]]\n"))))
+      (orgwise-index)
+      ;; 1. Consult live preview path via cl-letf stub.
+      (let ((captured-state nil)
+            (preview-saw-file nil)
+            (preview-saw-text nil)
+            (orig-buf (current-buffer)))
+        (cl-letf (((symbol-function 'consult--read)
+                   (lambda (candidates &rest plist)
+                     (setq captured-state (plist-get plist :state))
+                     (should (functionp captured-state))
+                     (let ((cand (car candidates)))
+                       (funcall captured-state 'setup nil)
+                       (funcall captured-state 'preview cand)
+                       (let ((vis (find-buffer-visiting file)))
+                         (setq preview-saw-file (buffer-live-p vis))
+                         (when vis
+                           (with-current-buffer vis
+                             (setq preview-saw-text
+                                   (looking-at-p (regexp-quote "[[hl:green][Consult preview target"))))))
+                       (funcall captured-state 'exit nil)
+                       cand))))
+          (orgwise-search))
+        (should preview-saw-file)
+        (should preview-saw-text)
+        (should (equal (buffer-file-name) (file-truename file)))
+        (when-let ((vis (find-buffer-visiting file)))
+          (kill-buffer vis))
+        (set-buffer orig-buf))
+      ;; 2. Plain completing-read fallback when consult--read is absent.
+      (cl-letf (((symbol-function 'consult--read) nil)
+                ((symbol-function 'completing-read)
+                 (lambda (_prompt collection &rest _)
+                   (caar collection))))
+        (orgwise-search)
+        (should (equal (buffer-file-name) (file-truename file)))
+        (when-let ((vis (find-buffer-visiting file)))
+          (kill-buffer vis))))))
+
+(ert-deftest orgwise-digest-renders-limit-and-close-safety ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "digest.org"
+     (concat "#+title: Digest Book\n\n"
+             "* Chapter 1\n"
+             "[[hl:yellow][Digest passage one.]]\n\n"
+             "[[hl:green][Digest passage two.]]\n\n"
+             "[[hl:blue][Digest passage three.]]\n"))
+    (orgwise-index)
+    (let ((orgwise-digest-limit 2)
+          (due-before (length (orgwise-due))))
+      (should (= due-before 3))
+      (unwind-protect
+          (progn
+            (orgwise-digest)
+            (with-current-buffer "*orgwise-digest*"
+              (should (eq major-mode 'orgwise-digest-mode))
+              (let ((text (buffer-string)))
+                (should (string-match-p "Digest passage one\\." text))
+                (should (string-match-p "Digest passage two\\." text))
+                (should-not (string-match-p "Digest passage three\\." text))))
+            ;; Closing without acting must not grade or advance any highlight.
+            (with-current-buffer "*orgwise-digest*"
+              (quit-window t))
+            (should (= (length (orgwise-due)) 3)))
+        (when-let ((buf (get-buffer "*orgwise-digest*")))
+          (kill-buffer buf))))))
+
+(ert-deftest orgwise-digest-feedback-keep-all-and-undo ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "digest2.org"
+     (concat "#+title: Digest Feedback\n\n"
+             "* Notes\n"
+             "[[hl:yellow][Card alpha.]]\n\n"
+             "[[hl:green][Card beta.]]\n\n"
+             "[[hl:blue][Card gamma.]]\n\n"
+             "[[hl:purple][Card delta.]]\n"))
+    (orgwise-index)
+    (let ((id-a (plist-get (orgwise-test-find "Card alpha.") :id))
+          (id-b (plist-get (orgwise-test-find "Card beta.") :id))
+          (id-c (plist-get (orgwise-test-find "Card gamma.") :id))
+          (id-d (plist-get (orgwise-test-find "Card delta.") :id)))
+      (unwind-protect
+          (progn
+            (orgwise-digest (list :ids (list id-a id-b id-c id-d)))
+            (with-current-buffer "*orgwise-digest*"
+              ;; Card 1: Keep (good)
+              (orgwise-digest-keep)
+              (should (string-match-p "\\[Kept → " (buffer-string)))
+              (should (> (plist-get (orgwise--public id-a) :repetitions) 0))
+              ;; Card 2: Mute
+              (orgwise-digest-mute)
+              (should (string-match-p "\\[Muted\\]" (buffer-string)))
+              (should (plist-get (orgwise--public id-b) :muted))
+              ;; Keep all remaining (cards 3 and 4)
+              (orgwise-digest-keep-remaining)
+              (should (> (plist-get (orgwise--public id-c) :repetitions) 0))
+              (should (> (plist-get (orgwise--public id-d) :repetitions) 0))
+              (should (string-match-p "4/4 acted" (buffer-string)))
+              ;; Undo Keep all remaining in one stroke
+              (orgwise-digest-undo)
+              (should (= (plist-get (orgwise--public id-c) :repetitions) 0))
+              (should (= (plist-get (orgwise--public id-d) :repetitions) 0))
+              (should (string-match-p "2/4 acted" (buffer-string)))
+              ;; Undo Mute
+              (orgwise-digest-undo)
+              (should-not (plist-get (orgwise--public id-b) :muted))
+              ;; Skip card 2 and undo skip
+              (orgwise-digest-skip)
+              (should (string-match-p "\\[Skipped\\]" (buffer-string)))
+              (orgwise-digest-undo)
+              (should-not (string-match-p "\\[Skipped\\]" (buffer-string)))))
+        (when-let ((buf (get-buffer "*orgwise-digest*")))
+          (kill-buffer buf))))))
+
+(ert-deftest orgwise-digest-live-toggle-and-review-style ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "toggle.org"
+     (concat "#+title: Toggle Book\n\n"
+             "* Notes\n"
+             "[[hl:yellow][Toggle one.]]\n\n"
+             "[[hl:green][Toggle two.]]\n\n"
+             "[[hl:blue][Toggle three.]]\n"))
+    (orgwise-index)
+    (let ((id-1 (plist-get (orgwise-test-find "Toggle one.") :id))
+          (id-2 (plist-get (orgwise-test-find "Toggle two.") :id))
+          (id-3 (plist-get (orgwise-test-find "Toggle three.") :id)))
+      (unwind-protect
+          (progn
+            ;; orgwise-review-style = 'digest dispatches orgwise-review to Digest
+            (let ((orgwise-review-style 'digest))
+              (orgwise-review (list :ids (list id-1 id-2 id-3))))
+            (should (get-buffer "*orgwise-digest*"))
+            (with-current-buffer "*orgwise-digest*"
+              (should (eq major-mode 'orgwise-digest-mode))
+              ;; Act on card 1, then toggle to Single-Card Review
+              (orgwise-digest-keep)
+              (orgwise-digest-toggle-view))
+            ;; Single-Card Review should have ONLY the 2 remaining cards (id-2, id-3)
+            (with-current-buffer "*orgwise-review*"
+              (should (eq major-mode 'orgwise-review-mode))
+              (should (equal orgwise-review--queue (list id-2 id-3)))
+              ;; Act on id-2 in Single-Card Review, then toggle back to Digest
+              (orgwise-review-good)
+              (orgwise-review-toggle-view))
+            ;; Digest should now have ONLY the 1 remaining card (id-3)
+            (with-current-buffer "*orgwise-digest*"
+              (should (eq major-mode 'orgwise-digest-mode))
+              (should (equal orgwise-digest--ids (list id-3)))))
+        (dolist (name '("*orgwise-digest*" "*orgwise-review*"))
+          (when-let ((buf (get-buffer name)))
+            (kill-buffer buf)))))))
+
+(ert-deftest orgwise-digest-context-scope-and-parity ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "ctx-digest.org"
+     (concat "#+title: Context Digest\n\n"
+             "* Section\n"
+             "Preceding paragraph before highlight.\n\n"
+             "[[hl:green][Green insight for digest.]]\n\n"
+             "Following paragraph after highlight.\n\n"
+             "[[hl:yellow][Yellow note excluded by scope.]]\n"))
+    (orgwise-index)
+    (unwind-protect
+        (progn
+          ;; Scoped Digest by colour
+          (orgwise-digest '(:color "green"))
+          (with-current-buffer "*orgwise-digest*"
+            (let ((text (buffer-string)))
+              (should (string-match-p "Green insight for digest\\." text))
+              (should-not (string-match-p "Yellow note excluded by scope\\." text))
+              (should (string-match-p "\\[colour: green (Idea)\\]" text)))
+            ;; orgwise-highlight-at-point works inside a card
+            (let ((hl (orgwise-highlight-at-point)))
+              (should hl)
+              (should (equal (plist-get hl :text) "Green insight for digest.")))
+            ;; Inline multi-paragraph context toggle
+            (orgwise-digest-toggle-context)
+            (let ((expanded (buffer-string)))
+              (should (string-match-p "Context (expanded)" expanded))
+              (should (string-match-p "Preceding paragraph before highlight\\." expanded))
+              (should (string-match-p "Following paragraph after highlight\\." expanded)))
+            ;; Recolour in place
+            (orgwise-digest-recolor "blue")
+            (should (equal (plist-get (orgwise-test-find "Green insight for digest.")
+                                      :color)
+                           "blue"))
+            ;; Tag editing + Undo
+            (cl-letf (((symbol-function 'completing-read-multiple)
+                       (lambda (&rest _) '("digesttag"))))
+              (orgwise-digest-tag))
+            (should (member "digesttag"
+                            (plist-get (orgwise-test-find "Green insight for digest.")
+                                       :review-tags)))
+            (orgwise-digest-undo)
+            (should-not (member "digesttag"
+                                (plist-get (orgwise-test-find "Green insight for digest.")
+                                           :review-tags)))))
+      (when-let ((buf (get-buffer "*orgwise-digest*")))
+        (kill-buffer buf)))))
+
+(ert-deftest orgwise-color-candidates-and-read-color ()
+  "Default Colour Roles appear in completion candidates and resolve cleanly."
+  (let ((cands (orgwise--color-candidates)))
+    (dolist (role '("Passage" "Action" "Idea" "Context" "Reference" "Question" "Legacy"))
+      (should (member role cands))
+      (should (member (orgwise-resolve-color role) orgwise-colors)))
+    (should (equal (orgwise-resolve-color "Passage") "yellow"))
+    (should (equal (orgwise-resolve-color "Action") "orange"))
+    (should (equal (orgwise-resolve-color "Context") "aqua"))
+    (should (equal (orgwise-resolve-color "Legacy") "red"))
+    (cl-letf (((symbol-function 'completing-read)
+               (lambda (_prompt _coll &rest _) "aqua (Context)")))
+      (should (equal (orgwise-read-color "Colour: ") "aqua")))))
+
+(ert-deftest orgwise-cache-delete-rebuilds-on-read-with-tuning ()
+  "Deleting cache transparently rebuilds highlights and preserves tuned intervals."
+  (orgwise-with-temp-home
+    (let ((orgwise-host-id "tune-host")
+          (orgwise-now-function (lambda () (encode-time 0 0 12 10 5 2026 t))))
+      (orgwise-test-write "tuned.org"
+                          "#+title: Tuned Book\n* Chapter\n[[hl:green][tuned memory]]\n")
+      (orgwise-index t)
+      (let* ((hl0 (orgwise-test-find "tuned memory"))
+             (id (plist-get hl0 :id))
+             (skey (plist-get hl0 :source-key))
+             (cfile (orgwise-cache-file)))
+        (orgwise-tune 'source skey 'less)
+        (orgwise-grade id 'good "2026-05-10")
+        (let* ((before (orgwise-test-find "tuned memory"))
+               (expected-interval (plist-get before :interval))
+               (expected-due (plist-get before :due)))
+          ;; With `less' (2.0x), first good grade (base 1 day) becomes 2 days.
+          (should (= expected-interval 2))
+          ;; Delete cache and reset in-memory state.
+          (delete-file cfile)
+          (should-not (file-exists-p cfile))
+          (orgwise--reset-state)
+          ;; Read API alone must rebuild highlights + replay tuning accurately.
+          (let* ((all (orgwise-highlights))
+                 (after (orgwise-test-find "tuned memory")))
+            (should (= (length all) 1))
+            (should after)
+            (should (= (plist-get after :interval) expected-interval))
+            (should (equal (plist-get after :due) expected-due))
+            (should (file-readable-p cfile))))))))
+
+(ert-deftest orgwise-highlight-at-point-unindexed-filetags ()
+  "Unindexed Org buffer preserves #+filetags in `orgwise-highlight-at-point'."
+  (with-temp-buffer
+    (insert "#+title: Unindexed Notes\n#+filetags: :research:reading:\n\n* Section :local:\n[[hl:yellow][unindexed quote]]\n")
+    (org-mode)
+    (goto-char (point-min))
+    (search-forward "unindexed quote")
+    (let ((hl (orgwise-highlight-at-point)))
+      (should hl)
+      (should (equal (plist-get hl :file-tags) '("research" "reading")))
+      (should (member "research" (plist-get hl :tags)))
+      (should (member "reading" (plist-get hl :tags)))
+      (should (member "local" (plist-get hl :tags))))))
+
+(ert-deftest orgwise-highlight-at-point-missing-header-returns-nil ()
+  "`orgwise-highlight-at-point' returns nil on header line in *orgwise-missing*."
+  (orgwise-with-temp-home
+    (let ((file (orgwise-test-write "gone.org" "* Notes\n[[hl:yellow][vanished quote]]\n")))
+      (orgwise-index t)
+      (delete-file file)
+      (orgwise-index t)
+      (orgwise-missing)
+      (unwind-protect
+          (with-current-buffer "*orgwise-missing*"
+            (goto-char (point-min))
+            (should (null (orgwise-highlight-at-point)))
+            (let ((pos (next-single-property-change (point-min) 'orgwise-missing-id)))
+              (should pos)
+              (goto-char pos)
+              (let ((hl (orgwise-highlight-at-point)))
+                (should hl)
+                (should (equal (plist-get hl :text) "vanished quote")))))
+        (when (get-buffer "*orgwise-missing*")
+          (kill-buffer "*orgwise-missing*"))))))
+
+(ert-deftest orgwise-actions-transient-groups-test ()
+  "Transient action layout groups actions by their GROUP label."
+  (let* ((groups (orgwise--action-transient-groups))
+         (names (mapcar (lambda (g) (aref g 0)) groups)))
+    (should (member "Synthesize" names))
+    (should (member "Edit" names))
+    (should (member "Navigate" names))
+    (should (>= (length groups) 3))
+    ;; Every group parses cleanly as Transient children.
+    (should (= (length (transient-parse-suffixes 'orgwise-act groups))
+               (length groups)))))
 
 (provide 'orgwise-tests)
 ;;; orgwise-tests.el ends here

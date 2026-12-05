@@ -106,6 +106,14 @@ A one-character edit also matches when both strings have at least
   :type 'boolean
   :group 'orgwise)
 
+(defcustom orgwise-sync-before-open t
+  "When non-nil, run a fast freshness sweep before opening Orgwise views.
+Views such as `orgwise-review' and `orgwise-browse' check watched
+files by modification time and size, re-parsing only files that
+changed externally."
+  :type 'boolean
+  :group 'orgwise)
+
 (defcustom orgwise-color-aliases
   '(("pink" . "purple")
     ("magenta" . "purple")
@@ -125,6 +133,45 @@ it is not."
   :type '(alist :key-type string :value-type string)
   :group 'orgwise)
 
+(defcustom orgwise-color-roles
+  '(("yellow" . (:label "Passage" :multiplier 1.0))
+    ("orange" . (:label "Action" :multiplier 1.0))
+    ("green"  . (:label "Idea" :multiplier 1.0))
+    ("aqua"   . (:label "Context" :multiplier 1.0))
+    ("blue"   . (:label "Reference" :multiplier 1.0))
+    ("purple" . (:label "Question" :multiplier 1.0))
+    ("red"    . (:label "Legacy" :multiplier 1.0)))
+  "Alist mapping canonical highlight colours to semantic Colour Roles.
+Each entry maps a canonical colour string to either a plist
+`(:label STRING :multiplier NUMBER)' or a plain label STRING,
+whose default multiplier is 1.0."
+  :type '(alist :key-type string
+                :value-type (choice (plist :key-type symbol :value-type sexp)
+                                    string))
+  :group 'orgwise)
+
+(defcustom orgwise-tuning-multipliers
+  '((more   . 0.5)
+    (normal . 1.0)
+    (less   . 2.0)
+    (never  . nil))
+  "Alist mapping Frequency Tuning levels to interval multipliers.
+A nil multiplier (such as `never') excludes matching highlights
+from review queues."
+  :type '(alist :key-type symbol
+                :value-type (choice (const :tag "Exclude" nil) number))
+  :group 'orgwise)
+
+(defcustom orgwise-tuning-clamp '(0.25 . 4.0)
+  "Cons cell `(MIN . MAX)' clamping combined Frequency Tuning multipliers."
+  :type '(cons number number)
+  :group 'orgwise)
+
+(defcustom orgwise-max-interval 365
+  "Maximum resurfacing interval in days, or nil for uncapped."
+  :type '(choice (const :tag "Uncapped" nil) integer)
+  :group 'orgwise)
+
 (defcustom orgwise-review-limit 20
   "Maximum number of cards offered by one `orgwise-review' session."
   :type 'integer
@@ -134,6 +181,19 @@ it is not."
   "Maximum number of never-reviewed cards in one review session.
 The session also stops at `orgwise-review-limit'."
   :type 'integer
+  :group 'orgwise)
+
+(defcustom orgwise-digest-limit 7
+  "Maximum number of highlights shown in one `orgwise-digest' session."
+  :type 'integer
+  :group 'orgwise)
+
+(defcustom orgwise-review-style 'card
+  "Preferred view opened by `orgwise-review'.
+When `card', open the Single-Card Review buffer (`*orgwise-review*').
+When `digest', open the scrollable Daily Digest (`*orgwise-digest*')."
+  :type '(choice (const :tag "Single-Card Review" card)
+                 (const :tag "Daily Digest" digest))
   :group 'orgwise)
 
 (defcustom orgwise-sm2-hard-factor 1.2
@@ -182,6 +242,77 @@ written directly."
 (defcustom orgwise-agenda-block-limit 8
   "Maximum number of due highlights inserted by `orgwise-agenda-insert-block'."
   :type 'integer
+  :group 'orgwise)
+
+(defcustom orgwise-actions
+  '(("p" "Promote to new note" orgwise-promote "Synthesize")
+    ("a" "Promote (append to note)" orgwise-promote-append "Synthesize")
+    ("t" "Capture / Create TODO" orgwise-capture-todo "Synthesize")
+    ("c" "Copy quote + citation" orgwise-copy-citation "Synthesize")
+    ("r" "Recolour highlight" orgwise-action-recolor "Edit")
+    ("n" "Edit note" orgwise-action-edit-note "Edit")
+    ("o" "Open source" orgwise-action-open "Navigate"))
+  "Registry of Synthesis Actions shown in `orgwise-act'.
+Each entry is a list of the form (KEY DESCRIPTION FUNCTION [GROUP]).
+KEY is a transient key string, DESCRIPTION is the menu label,
+FUNCTION is called with one argument (the highlight plist at point),
+and optional GROUP names the column or section in the Transient menu."
+  :type '(repeat (list (string :tag "Key")
+                       (string :tag "Description")
+                       (function :tag "Handler")
+                       (choice (const :tag "Default group" nil)
+                               (string :tag "Group"))))
+  :group 'orgwise)
+
+(defcustom orgwise-promote-backend 'auto
+  "Backend used by `orgwise-promote' and `orgwise-promote-append'.
+`auto' prefers `org-roam' when available, then `denote', and falls
+back to `plain' Org files under `orgwise-promote-directory'."
+  :type '(choice (const :tag "Auto-detect" auto)
+                 (const :tag "Org-roam" org-roam)
+                 (const :tag "Denote" denote)
+                 (const :tag "Plain Org" plain))
+  :group 'orgwise)
+
+(defcustom orgwise-promote-directory nil
+  "Directory where plain-Org promoted notes are created.
+When nil, defaults to \"notes\" under `org-directory' when it exists,
+otherwise under `orgwise-store-directory'."
+  :type '(choice (const :tag "Default" nil) directory)
+  :group 'orgwise)
+
+(defcustom orgwise-promote-ensure-source-id t
+  "When non-nil, ensure the source heading has an `:ID:' before promoting.
+This produces rename-proof `id:' backlinks in promoted notes.
+When nil, source headings are left untouched and `file:' or URL
+backlinks are emitted instead."
+  :type 'boolean
+  :group 'orgwise)
+
+(defcustom orgwise-promote-format-function nil
+  "Optional function to format the body of a promoted note.
+Called with (HL BACKLINK) and expected to return an Org string.
+When nil, Orgwise uses its built-in quote, note, and backlink format."
+  :type '(choice (const :tag "Built-in format" nil) function)
+  :group 'orgwise)
+
+(defcustom orgwise-todo-file nil
+  "Fallback Org file used by `orgwise-capture-todo' without `org-capture'.
+When nil, defaults to \"todo.org\" under `org-directory' when it exists,
+otherwise under `orgwise-store-directory'."
+  :type '(choice (const :tag "Default" nil) file)
+  :group 'orgwise)
+
+(defcustom orgwise-capture-template nil
+  "Optional `org-capture' template key used by `orgwise-capture-todo'.
+When non-nil and `org-capture' is available, `orgwise-capture-todo'
+invokes `org-capture' with this template key."
+  :type '(choice (const :tag "Plain Org fallback" nil) string)
+  :group 'orgwise)
+
+(defcustom orgwise-browse-preview t
+  "When non-nil, open a live preview pane alongside `orgwise-browse'."
+  :type 'boolean
   :group 'orgwise)
 
 (defface orgwise-hl-yellow
@@ -264,8 +395,13 @@ written directly."
 
 (require 'orgwise-parse)
 (require 'orgwise-index)
+(require 'orgwise-author)
 (require 'orgwise-review)
+(require 'orgwise-digest)
 (require 'orgwise-browse)
+(require 'orgwise-missing)
+(require 'orgwise-actions)
+(require 'orgwise-sources)
 (require 'orgwise-import)
 
 (provide 'orgwise)
