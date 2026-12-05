@@ -981,5 +981,125 @@
         (should (eq (alist-get 'excluded json-tuning) :false))
         (should (= (alist-get 'multiplier json-tuning) 0.5))))))
 
+(ert-deftest orgwise-auto-index-mode-indexes-only-saved-file ()
+  (orgwise-with-temp-home
+    (let* ((file-a (orgwise-test-write "a.org" "#+title: A\n\n[[hl:yellow][alpha one]]\n"))
+           (file-b (orgwise-test-write "b.org" "#+title: B\n\n[[hl:green][beta one]]\n"))
+           (extra-dir (expand-file-name "extra" root))
+           (extra-file (expand-file-name "extra.org" extra-dir))
+           (outside-file (expand-file-name "outside.org" extra-dir))
+           (excluded-file (orgwise-test-write ".git/ignored.org" "#+title: Ignored\n\n[[hl:blue][secret]]\n"))
+           (orgwise-files (list extra-file))
+           (hook-ran nil))
+      (make-directory extra-dir t)
+      (let ((coding-system-for-write 'utf-8-unix))
+        (write-region "#+title: Extra\n\n[[hl:aqua][extra one]]\n" nil extra-file nil 'silent)
+        (write-region "#+title: Outside\n\n[[hl:red][outside one]]\n" nil outside-file nil 'silent))
+      (orgwise-index)
+      (should (orgwise-test-find "alpha one"))
+      (should (orgwise-test-find "beta one"))
+      (should (orgwise-test-find "extra one"))
+      (should-not (orgwise-test-find "outside one"))
+      (should-not (orgwise-test-find "secret"))
+      ;; Modify file-b externally on disk so we can verify saving file-a
+      ;; does NOT scan or reparse untouched file-b.
+      (let ((coding-system-for-write 'utf-8-unix))
+        (write-region "#+title: B\n\n[[hl:green][beta one]]\n[[hl:blue][beta external]]\n"
+                      nil file-b nil 'silent))
+      (orgwise-auto-index-mode 1)
+      (unwind-protect
+          (progn
+            ;; Save file-a via a real buffer: should index alpha two, not run org-mode-hook, not scan file-b.
+            (let ((buf (find-file-noselect file-a)))
+              (unwind-protect
+                  (with-current-buffer buf
+                    (goto-char (point-max))
+                    (insert "[[hl:purple][alpha two]]\n")
+                    (let ((org-mode-hook (list (lambda () (setq hook-ran t)))))
+                      (save-buffer)))
+                (kill-buffer buf)))
+            (should-not hook-ran)
+            (should (orgwise-test-find "alpha two"))
+            (should-not (orgwise-test-find "beta external"))
+            ;; Save extra-file (in orgwise-files): should be indexed.
+            (let ((buf (find-file-noselect extra-file)))
+              (unwind-protect
+                  (with-current-buffer buf
+                    (goto-char (point-max))
+                    (insert "[[hl:orange][extra two]]\n")
+                    (save-buffer))
+                (kill-buffer buf)))
+            (should (orgwise-test-find "extra two"))
+            ;; Save outside-file and excluded-file: should NOT be indexed.
+            (dolist (f (list outside-file excluded-file))
+              (let ((buf (find-file-noselect f)))
+                (unwind-protect
+                    (with-current-buffer buf
+                      (goto-char (point-max))
+                      (insert "[[hl:yellow][never indexed]]\n")
+                      (save-buffer))
+                  (kill-buffer buf))))
+            (should-not (orgwise-test-find "never indexed")))
+        (orgwise-auto-index-mode -1)))))
+
+(ert-deftest orgwise-sync-freshness-detects-external-create-edit-delete ()
+  (orgwise-with-temp-home
+    (let ((file-a (orgwise-test-write "a.org" "#+title: A\n\n[[hl:yellow][alpha one]]\n"))
+          (file-b (orgwise-test-write "b.org" "#+title: B\n\n[[hl:green][beta one]]\n")))
+      (orgwise-test-write "unchanged.org" "#+title: U\n\n[[hl:aqua][steady one]]\n")
+      (orgwise-index)
+      ;; Externally edit a.org, create c.org, delete b.org.
+      (let ((coding-system-for-write 'utf-8-unix))
+        (write-region "#+title: A\n\n[[hl:yellow][alpha one]]\n[[hl:blue][alpha edited]]\n"
+                      nil file-a nil 'silent))
+      (orgwise-test-write "c.org" "#+title: C\n\n[[hl:purple][gamma new]]\n")
+      (delete-file file-b)
+      (let ((stats (orgwise-sync-freshness)))
+        (should (= (plist-get stats :parsed) 2))
+        (should (= (plist-get stats :new) 2))
+        (should (= (plist-get stats :missing) 1)))
+      (should (orgwise-test-find "alpha edited"))
+      (should (orgwise-test-find "gamma new"))
+      (should (orgwise-test-find "steady one"))
+      (should (plist-get (orgwise-test-find "beta one") :missing))
+      ;; Second sweep with no changes parses nothing.
+      (let ((stats2 (orgwise-sync-freshness)))
+        (should (= (plist-get stats2 :parsed) 0))
+        (should (= (plist-get stats2 :new) 0))
+        (should (= (plist-get stats2 :updated) 0))
+        (should (= (plist-get stats2 :missing) 0))))))
+
+(ert-deftest orgwise-sync-before-open-honored-by-review-and-browse ()
+  (orgwise-with-temp-home
+    (orgwise-test-write "a.org" "#+title: A\n\n[[hl:yellow][initial card]]\n")
+    (orgwise-index)
+    ;; External file for browse.
+    (orgwise-test-write "b.org" "#+title: B\n\n[[hl:green][external for browse]]\n")
+    (let ((orgwise-sync-before-open nil))
+      (orgwise-browse)
+      (when-let ((buf (get-buffer "*orgwise-browse*")))
+        (kill-buffer buf)))
+    (should-not (orgwise-test-find "external for browse"))
+    (let ((orgwise-sync-before-open t))
+      (orgwise-browse)
+      (unwind-protect
+          (with-current-buffer "*orgwise-browse*"
+            (should (string-match-p "external for browse" (buffer-string))))
+        (when-let ((buf (get-buffer "*orgwise-browse*")))
+          (kill-buffer buf))))
+    (should (orgwise-test-find "external for browse"))
+    ;; External file for review.
+    (orgwise-test-write "c.org" "#+title: C\n\n[[hl:purple][external for review]]\n")
+    (let ((orgwise-sync-before-open nil))
+      (orgwise-review)
+      (when-let ((buf (get-buffer "*orgwise-review*")))
+        (kill-buffer buf)))
+    (should-not (orgwise-test-find "external for review"))
+    (let ((orgwise-sync-before-open t))
+      (orgwise-review)
+      (when-let ((buf (get-buffer "*orgwise-review*")))
+        (kill-buffer buf)))
+    (should (orgwise-test-find "external for review"))))
+
 (provide 'orgwise-tests)
 ;;; orgwise-tests.el ends here
