@@ -244,32 +244,46 @@ omitted."
 The same keys are bound in Evil's normal state when Evil is loaded.")
 
 (declare-function evil-set-initial-state "evil" (mode state))
-(declare-function evil-define-key "evil" (state keymap key def &rest bindings))
+(declare-function evil-define-key* "evil" (state keymap key def &rest bindings))
 (declare-function evil-normal-state "evil" (&optional arg))
 
-(defun orgwise-review--install-evil ()
-  "Bind review keys in Evil's normal state, when Evil is available."
-  (when (fboundp 'evil-set-initial-state)
-    (evil-set-initial-state 'orgwise-review-mode 'normal))
-  (when (fboundp 'evil-define-key)
-    (evil-define-key 'normal orgwise-review-mode-map
-      "a" #'orgwise-review-again
-      "h" #'orgwise-review-hard
-      "g" #'orgwise-review-good
-      "e" #'orgwise-review-easy
-      "s" #'orgwise-review-skip
-      "o" #'orgwise-review-open
-      "n" #'orgwise-review-edit-note
-      "d" #'orgwise-review-discard
-      "t" #'orgwise-review-tag
-      "q" #'quit-window
-      "?" #'describe-mode)))
+(defun orgwise--install-evil-keys (mode keymap &rest bindings)
+  "Register Evil normal-state BINDINGS for MODE in KEYMAP.
+BINDINGS is an alternating list of KEY and DEF passed to
+`evil-define-key*'.  Does nothing when Evil is not loaded, and
+also hooks `evil-mode-hook' so bindings are installed if Evil
+loads later."
+  (let ((install
+         (lambda ()
+           (when (fboundp 'evil-set-initial-state)
+             (evil-set-initial-state mode 'normal))
+           (when (and bindings (fboundp 'evil-define-key*))
+             (apply #'evil-define-key* 'normal keymap bindings)))))
+    (add-hook 'evil-mode-hook install)
+    (funcall install)))
 
-;; Evil may load before or after this library.  `evil-mode-hook' covers
-;; the later case; the immediate call covers the earlier one.  The
-;; review keymap itself already has the same keys for vanilla Emacs.
-(add-hook 'evil-mode-hook #'orgwise-review--install-evil)
-(orgwise-review--install-evil)
+(defun orgwise--enter-evil-normal-state ()
+  "Switch the current buffer to Evil normal state when Evil is loaded."
+  (when (fboundp 'evil-normal-state)
+    (evil-normal-state)))
+
+;; Evil may load before or after this library.  `orgwise--install-evil-keys'
+;; registers on `evil-mode-hook' for the later case and runs immediately
+;; for the earlier one.  The review keymap itself already has the same
+;; keys for vanilla Emacs.
+(orgwise--install-evil-keys
+ 'orgwise-review-mode orgwise-review-mode-map
+ "a" #'orgwise-review-again
+ "h" #'orgwise-review-hard
+ "g" #'orgwise-review-good
+ "e" #'orgwise-review-easy
+ "s" #'orgwise-review-skip
+ "o" #'orgwise-review-open
+ "n" #'orgwise-review-edit-note
+ "d" #'orgwise-review-discard
+ "t" #'orgwise-review-tag
+ "q" #'quit-window
+ "?" #'describe-mode)
 
 (define-derived-mode orgwise-review-mode special-mode "Orgwise-Review"
   "Review one Orgwise highlight at a time.
@@ -287,8 +301,7 @@ keys are bound there too, so `g' grades Good rather than running
 Evil's goto prefix."
   :group 'orgwise
   (setq-local revert-buffer-function #'orgwise-review--refresh)
-  (when (fboundp 'evil-normal-state)
-    (evil-normal-state)))
+  (orgwise--enter-evil-normal-state))
 
 ;; `define-derived-mode' installs its own sparse keymap if ours was
 ;; created first; re-parent and rebind in case it replaced the map.
