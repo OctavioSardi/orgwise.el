@@ -231,6 +231,72 @@ written directly."
   :type 'integer
   :group 'orgwise)
 
+(defcustom orgwise-actions
+  '(("p" "Promote to new note" orgwise-promote "Synthesize")
+    ("a" "Promote (append to note)" orgwise-promote-append "Synthesize")
+    ("t" "Capture / Create TODO" orgwise-capture-todo "Synthesize")
+    ("c" "Copy quote + citation" orgwise-copy-citation "Synthesize")
+    ("r" "Recolour highlight" orgwise-action-recolor "Edit")
+    ("n" "Edit note" orgwise-action-edit-note "Edit")
+    ("o" "Open source" orgwise-action-open "Navigate"))
+  "Registry of Synthesis Actions shown in `orgwise-act'.
+Each entry is a list of the form (KEY DESCRIPTION FUNCTION [GROUP]).
+KEY is a transient key string, DESCRIPTION is the menu label,
+FUNCTION is called with one argument (the highlight plist at point),
+and optional GROUP names the column or section in the Transient menu."
+  :type '(repeat (list (string :tag "Key")
+                       (string :tag "Description")
+                       (function :tag "Handler")
+                       (choice (const :tag "Default group" nil)
+                               (string :tag "Group"))))
+  :group 'orgwise)
+
+(defcustom orgwise-promote-backend 'auto
+  "Backend used by `orgwise-promote' and `orgwise-promote-append'.
+`auto' prefers `org-roam' when available, then `denote', and falls
+back to `plain' Org files under `orgwise-promote-directory'."
+  :type '(choice (const :tag "Auto-detect" auto)
+                 (const :tag "Org-roam" org-roam)
+                 (const :tag "Denote" denote)
+                 (const :tag "Plain Org" plain))
+  :group 'orgwise)
+
+(defcustom orgwise-promote-directory nil
+  "Directory where plain-Org promoted notes are created.
+When nil, defaults to \"notes\" under `org-directory' when it exists,
+otherwise under `orgwise-store-directory'."
+  :type '(choice (const :tag "Default" nil) directory)
+  :group 'orgwise)
+
+(defcustom orgwise-promote-ensure-source-id t
+  "When non-nil, ensure the source heading has an `:ID:' before promoting.
+This produces rename-proof `id:' backlinks in promoted notes.
+When nil, source headings are left untouched and `file:' or URL
+backlinks are emitted instead."
+  :type 'boolean
+  :group 'orgwise)
+
+(defcustom orgwise-promote-format-function nil
+  "Optional function to format the body of a promoted note.
+Called with (HL BACKLINK) and expected to return an Org string.
+When nil, Orgwise uses its built-in quote, note, and backlink format."
+  :type '(choice (const :tag "Built-in format" nil) function)
+  :group 'orgwise)
+
+(defcustom orgwise-todo-file nil
+  "Fallback Org file used by `orgwise-capture-todo' without `org-capture'.
+When nil, defaults to \"todo.org\" under `org-directory' when it exists,
+otherwise under `orgwise-store-directory'."
+  :type '(choice (const :tag "Default" nil) file)
+  :group 'orgwise)
+
+(defcustom orgwise-capture-template nil
+  "Optional `org-capture' template key used by `orgwise-capture-todo'.
+When non-nil and `org-capture' is available, `orgwise-capture-todo'
+invokes `org-capture' with this template key."
+  :type '(choice (const :tag "Plain Org fallback" nil) string)
+  :group 'orgwise)
+
 (defface orgwise-hl-yellow
   '((((class color) (min-colors 88) (background dark))
      :background "#d79921" :foreground "#282828")
@@ -315,6 +381,7 @@ written directly."
 (require 'orgwise-review)
 (require 'orgwise-browse)
 (require 'orgwise-missing)
+(require 'orgwise-actions)
 (require 'orgwise-import)
 
 (provide 'orgwise)

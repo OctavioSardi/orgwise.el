@@ -346,6 +346,7 @@ KEYFN returns a string or a list of strings."
           (cons "last_review" (plist-get hl :last-review))
           (cons "muted" (orgwise--json-bool (plist-get hl :muted)))
           (cons "hotd_count" (or (plist-get hl :hotd-count) 0))
+          (cons "promoted_to" (or (plist-get hl :promoted-to) []))
           (cons "tuning"
                 (list (cons "excluded"
                             (orgwise--json-bool (plist-get tuning :excluded)))

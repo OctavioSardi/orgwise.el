@@ -780,7 +780,7 @@
          (emacs (expand-file-name invocation-name invocation-directory))
          (files '("orgwise.el" "orgwise-parse.el" "orgwise-index.el"
                   "orgwise-author.el" "orgwise-review.el" "orgwise-browse.el"
-                  "orgwise-missing.el"
+                  "orgwise-missing.el" "orgwise-actions.el"
                   "orgwise-import.el")))
     (unwind-protect
         (progn
@@ -1442,6 +1442,319 @@
       (when-let ((buf (get-buffer "*orgwise-review*")))
         (kill-buffer buf)))
     (should (orgwise-test-find "external for review"))))
+
+(ert-deftest orgwise-highlight-at-point-test ()
+  "Resolve highlights uniformly across Org, Review, Browse, Missing, and hooks."
+  (orgwise-with-temp-home
+    (let ((file (orgwise-test-write
+                 "notes.org"
+                 (concat "#+title: Synthesis Book\n"
+                         "#+author: Ada Lovelace\n\n"
+                         "* Chapter 1\n"
+                         "[[hl:yellow][indexed passage]][fn:: a note]\n"))))
+      (orgwise-index)
+      (let ((indexed (orgwise-test-find "indexed passage")))
+        (should indexed)
+        ;; 1. Live Org buffer (indexed highlight).
+        (with-current-buffer (find-file-noselect file)
+          (unwind-protect
+              (progn
+                (goto-char (point-min))
+                (search-forward "indexed passage")
+                (let ((hl (orgwise-highlight-at-point)))
+                  (should hl)
+                  (should (equal (plist-get hl :id) (plist-get indexed :id)))
+                  (should (equal (plist-get hl :text) "indexed passage"))
+                  (should (equal (plist-get hl :note) "a note"))))
+            (kill-buffer (current-buffer))))
+        ;; 2. Live Org buffer (unindexed highlight synthesized on the fly).
+        (let ((unindexed-file (orgwise-test-write
+                               "draft.org"
+                               "#+title: Draft\n\n[[hl:green][fresh passage]]\n")))
+          (with-current-buffer (find-file-noselect unindexed-file)
+            (unwind-protect
+                (progn
+                  (goto-char (point-min))
+                  (search-forward "fresh passage")
+                  (let ((hl (orgwise-highlight-at-point)))
+                    (should hl)
+                    (should (equal (plist-get hl :text) "fresh passage"))
+                    (should (equal (plist-get hl :color) "green"))
+                    (should (equal (plist-get hl :source-title) "Draft"))))
+              (kill-buffer (current-buffer)))))
+        ;; 3. Review mode.
+        (orgwise-review)
+        (unwind-protect
+            (with-current-buffer "*orgwise-review*"
+              (let ((hl (orgwise-highlight-at-point)))
+                (should hl)
+                (should (equal (plist-get hl :id) (plist-get indexed :id)))))
+          (when-let ((buf (get-buffer "*orgwise-review*")))
+            (kill-buffer buf)))
+        ;; 4. Browse mode.
+        (orgwise-browse)
+        (unwind-protect
+            (with-current-buffer "*orgwise-browse*"
+              (goto-char (point-min))
+              (search-forward "indexed passage")
+              (let ((hl (orgwise-highlight-at-point)))
+                (should hl)
+                (should (equal (plist-get hl :id) (plist-get indexed :id)))))
+          (when-let ((buf (get-buffer "*orgwise-browse*")))
+            (kill-buffer buf)))
+        ;; 5. Missing mode.
+        (orgwise-test-write "notes.org" "#+title: Synthesis Book\n\n* Chapter 1\n")
+        (orgwise-index)
+        (orgwise-missing)
+        (unwind-protect
+            (with-current-buffer "*orgwise-missing*"
+              (goto-char (point-min))
+              (search-forward "indexed passage")
+              (let ((hl (orgwise-highlight-at-point)))
+                (should hl)
+                (should (equal (plist-get hl :id) (plist-get indexed :id)))
+                (should (plist-get hl :missing))))
+          (when-let ((buf (get-buffer "*orgwise-missing*")))
+            (kill-buffer buf)))
+        ;; 6. Extensible buffer-local & hook dispatch.
+        (with-temp-buffer
+          (setq-local orgwise-highlight-at-point-function
+                      (lambda () '(:id "custom-1" :text "custom hl")))
+          (should (equal (plist-get (orgwise-highlight-at-point) :id)
+                         "custom-1")))
+        (with-temp-buffer
+          (let ((orgwise-highlight-at-point-functions
+                 (cons (lambda () '(:id "hook-1" :text "hook hl"))
+                       orgwise-highlight-at-point-functions)))
+            (should (equal (plist-get (orgwise-highlight-at-point) :id)
+                           "hook-1"))))))))
+
+(ert-deftest orgwise-actions-registry-and-transient-test ()
+  "Register custom Synthesis Actions and drive them via Transient and runner."
+  (orgwise-with-temp-home
+    (orgwise-test-write "a.org" "#+title: Source A\n\n[[hl:yellow][actionable idea]]\n")
+    (orgwise-index)
+    (let* ((hl (orgwise-test-find "actionable idea"))
+           (captured nil)
+           (custom-fn (lambda (item)
+                        (setq captured (plist-get item :text))
+                        :anki-ok))
+           (orgwise-actions
+            (append orgwise-actions
+                    (list (list "k" "Send to Anki" custom-fn "Custom")))))
+      ;; Transient prefix is defined.
+      (should (fboundp 'orgwise-act))
+      (should (get 'orgwise-act 'transient--prefix))
+      ;; Dynamic suffix generation includes built-in and custom actions.
+      (let ((suffixes (orgwise--action-transient-specs)))
+        (should (cl-some (lambda (spec)
+                           (and (equal (car spec) "k")
+                                (equal (cadr spec) "Send to Anki")))
+                         suffixes))
+        (should (cl-some (lambda (spec)
+                           (equal (car spec) "p"))
+                         suffixes)))
+      ;; Programmatic runner by key and by function.
+      (should (eq (orgwise-run-action "k" hl) :anki-ok))
+      (should (equal captured "actionable idea"))
+      (setq captured nil)
+      (should (eq (orgwise-run-action custom-fn hl) :anki-ok))
+      (should (equal captured "actionable idea")))))
+
+(ert-deftest orgwise-copy-citation-formats-test ()
+  "Format and copy highlight quotes with citations in org, markdown, and plain."
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "essay.org"
+     (concat "#+title: Deep Work\n"
+             "#+author: Cal Newport\n"
+             "#+source: https://example.com/deep-work\n\n"
+             "[[hl:yellow][Clarity about what matters]][fn:: key takeaway]\n"))
+    (orgwise-index)
+    (let ((hl (orgwise-test-find "Clarity about what matters"))
+          (kill-ring nil))
+      ;; Org format.
+      (let ((org-str (orgwise-copy-citation hl 'org)))
+        (should (string-match-p "#\\+begin_quote" org-str))
+        (should (string-match-p "Clarity about what matters" org-str))
+        (should (string-match-p "Cal Newport" org-str))
+        (should (string-match-p "https://example.com/deep-work" org-str))
+        (should (equal (car kill-ring) org-str)))
+      ;; Markdown format.
+      (let ((md-str (orgwise-copy-citation hl 'markdown)))
+        (should (string-match-p "^> Clarity about what matters" md-str))
+        (should (string-match-p "\\[Deep Work\\](https://example.com/deep-work)" md-str))
+        (should (equal (car kill-ring) md-str)))
+      ;; Plain text format.
+      (let ((plain-str (orgwise-copy-citation hl 'plain)))
+        (should (string-match-p "\"Clarity about what matters\"" plain-str))
+        (should (string-match-p "Cal Newport" plain-str))
+        (should (string-match-p "Deep Work" plain-str))
+        (should (equal (car kill-ring) plain-str))))))
+
+(ert-deftest orgwise-capture-todo-test ()
+  "Create TODOs via plain Org fallback and stubbed org-capture."
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "book.org"
+     "#+title: Systems Thinking\n\n* Chapter 2\n[[hl:orange][Build feedback loops]]\n")
+    (orgwise-index)
+    (let* ((hl (orgwise-test-find "Build feedback loops"))
+           (todo-file (expand-file-name "tasks.org" org-directory))
+           (orgwise-todo-file todo-file)
+           (orgwise-capture-template nil))
+      ;; Plain Org fallback appends a TODO heading.
+      (let ((result (orgwise-capture-todo hl)))
+        (should (equal result todo-file))
+        (should (file-exists-p todo-file))
+        (let ((body (with-temp-buffer
+                      (insert-file-contents todo-file)
+                      (buffer-string))))
+          (should (string-match-p "^\\* TODO Build feedback loops" body))
+          (should (string-match-p "Systems Thinking" body))))
+      ;; When orgwise-capture-template is set and org-capture is bound, delegate.
+      (let ((orgwise-capture-template "t")
+            (called nil))
+        (cl-letf (((symbol-function 'org-capture)
+                   (lambda (&optional _goto keys)
+                     (setq called keys)
+                     :captured)))
+          (should (eq (orgwise-capture-todo hl) :captured))
+          (should (equal called "t")))))))
+
+(ert-deftest orgwise-promote-plain-new-and-append-test ()
+  "Promote highlights to new and existing plain Org notes with ID backlinks."
+  (orgwise-with-temp-home
+    (let* ((src-file (orgwise-test-write
+                      "reading.org"
+                      (concat "#+title: Atomic Notes\n"
+                              "#+author: S. Ahrens\n\n"
+                              "* Slip-box\n"
+                              "[[hl:green][Write one idea per note]][fn:: core rule]\n")))
+           (notes-dir (expand-file-name "permanent" org-directory))
+           (orgwise-promote-backend 'plain)
+           (orgwise-promote-directory notes-dir)
+           (orgwise-promote-ensure-source-id t))
+      (orgwise-index)
+      (let* ((hl (orgwise-test-find "Write one idea per note"))
+             (id (plist-get hl :id))
+             (note-file (orgwise-promote hl "Evergreen Idea")))
+        (should (file-exists-p note-file))
+        ;; Source heading now has an :ID: property.
+        (let ((src-content (with-temp-buffer
+                             (insert-file-contents src-file)
+                             (buffer-string))))
+          (should (string-match-p ":ID:[ \t]+\\S-+" src-content)))
+        ;; Promoted note contains quote, note, and id: backlink.
+        (let ((note-content (with-temp-buffer
+                              (insert-file-contents note-file)
+                              (buffer-string))))
+          (should (string-match-p "Write one idea per note" note-content))
+          (should (string-match-p "core rule" note-content))
+          (should (string-match-p "\\[\\[id:" note-content)))
+        ;; Highlight stays active (unmuted) and records :promoted-to.
+        (let ((updated (orgwise-test-find "Write one idea per note")))
+          (should-not (plist-get updated :muted))
+          (should (plist-get updated :promoted-to))
+          (should (= 1 (length (plist-get updated :promoted-to)))))
+        ;; Journal event is path-free (does not leak machine-local temp root).
+        (let* ((jfile (orgwise-host-journal-file))
+               (jtext (with-temp-buffer
+                        (insert-file-contents jfile)
+                        (buffer-string))))
+          (should (string-match-p ":type promote" jtext))
+          (should-not (string-match-p (regexp-quote notes-dir) jtext)))
+        ;; Append into an existing note.
+        (let ((existing (expand-file-name "moc.org" notes-dir)))
+          (with-temp-file existing
+            (insert "#+title: Map of Content\n\n* Ideas\n"))
+          (orgwise-promote-append hl existing)
+          (let ((moc-content (with-temp-buffer
+                               (insert-file-contents existing)
+                               (buffer-string))))
+            (should (string-match-p "Write one idea per note" moc-content))))
+        ;; Replay from disk preserves both promotions and JSON exports promoted_to.
+        (orgwise--reset-state)
+        (let* ((replayed (orgwise-test-find "Write one idea per note"))
+               (json-file (expand-file-name "out.json" orgwise-directory)))
+          (should (equal (plist-get replayed :id) id))
+          (should (= 2 (length (plist-get replayed :promoted-to))))
+          (orgwise-export-json json-file)
+          (let* ((data (json-read-file json-file))
+                 (items (cdr (assoc 'highlights data)))
+                 (entry (aref items 0))
+                 (promos (cdr (assoc 'promoted_to entry))))
+            (should (= 2 (length promos)))))))))
+
+(ert-deftest orgwise-promote-no-source-id-test ()
+  "When orgwise-promote-ensure-source-id is nil, leave source untouched."
+  (orgwise-with-temp-home
+    (let* ((initial (concat "#+title: Untouched Source\n"
+                            "#+source: https://example.com/untouched\n\n"
+                            "* Section\n"
+                            "[[hl:yellow][Do not mutate my heading]]\n"))
+           (src-file (orgwise-test-write "untouched.org" initial))
+           (notes-dir (expand-file-name "permanent" org-directory))
+           (orgwise-promote-backend 'plain)
+           (orgwise-promote-directory notes-dir)
+           (orgwise-promote-ensure-source-id nil))
+      (orgwise-index)
+      (let* ((hl (orgwise-test-find "Do not mutate my heading"))
+             (note-file (orgwise-promote hl "Clean Backlink")))
+        (should (file-exists-p note-file))
+        ;; Source file is byte-for-byte unchanged (no :ID: drawer injected).
+        (should (equal initial
+                       (with-temp-buffer
+                         (insert-file-contents src-file)
+                         (buffer-string))))
+        ;; Promoted note uses URL or file: backlink instead of id:.
+        (let ((note-content (with-temp-buffer
+                              (insert-file-contents note-file)
+                              (buffer-string))))
+          (should-not (string-match-p "\\[\\[id:" note-content))
+          (should (string-match-p "https://example.com/untouched" note-content)))))))
+
+(ert-deftest orgwise-promote-backend-detection-test ()
+  "Auto-detect org-roam, denote, and plain backends with stubbed packages."
+  (orgwise-with-temp-home
+    (orgwise-test-write "s.org" "#+title: S\n\n[[hl:blue][Backend test]]\n")
+    (orgwise-index)
+    (let ((hl (orgwise-test-find "Backend test"))
+          (orgwise-promote-backend 'auto)
+          (orgwise-promote-ensure-source-id nil))
+      ;; Default (neither org-roam nor denote loaded).
+      (cl-letf (((symbol-function 'org-roam-capture-) nil)
+                ((symbol-function 'denote) nil))
+        (fmakunbound 'org-roam-capture-)
+        (fmakunbound 'denote)
+        (should (eq (orgwise-detect-promote-backend) 'plain)))
+      ;; Stubbed org-roam.
+      (let ((roam-called nil))
+        (cl-letf (((symbol-function 'org-roam-capture-)
+                   (lambda (&rest args)
+                     (setq roam-called args)
+                     "roam:node-123")))
+          (should (eq (orgwise-detect-promote-backend) 'org-roam))
+          (orgwise-promote hl "Roam Note")
+          (should roam-called)
+          (should (member "roam:Roam Note"
+                          (plist-get (orgwise-test-find "Backend test")
+                                     :promoted-to)))))
+      ;; Stubbed denote (when org-roam is absent).
+      (let ((denote-called nil))
+        (cl-letf (((symbol-function 'denote)
+                   (lambda (title &rest _args)
+                     (setq denote-called title)
+                     (let ((f (expand-file-name "20261205T000000--denote-note.org"
+                                                org-directory)))
+                       (with-temp-file f (insert (format "#+title: %s\n" title)))
+                       f))))
+          (should (eq (orgwise-detect-promote-backend) 'denote))
+          (orgwise-promote hl "Denote Note")
+          (should (equal denote-called "Denote Note"))
+          (should (member "denote:Denote Note"
+                          (plist-get (orgwise-test-find "Backend test")
+                                     :promoted-to))))))))
 
 (provide 'orgwise-tests)
 ;;; orgwise-tests.el ends here
