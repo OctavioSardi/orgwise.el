@@ -264,6 +264,7 @@ written directly."
 
 (require 'orgwise-parse)
 (require 'orgwise-index)
+(require 'orgwise-author)
 (require 'orgwise-review)
 (require 'orgwise-browse)
 (require 'orgwise-import)

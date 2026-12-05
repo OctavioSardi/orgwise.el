@@ -779,7 +779,8 @@
   (let* ((tmp (make-temp-file "orgwise-elc-test" t))
          (emacs (expand-file-name invocation-name invocation-directory))
          (files '("orgwise.el" "orgwise-parse.el" "orgwise-index.el"
-                  "orgwise-review.el" "orgwise-browse.el" "orgwise-import.el")))
+                  "orgwise-author.el" "orgwise-review.el" "orgwise-browse.el"
+                  "orgwise-import.el")))
     (unwind-protect
         (progn
           (dolist (f files)
@@ -845,6 +846,174 @@
                                       (with-current-buffer output-buf (buffer-string))))))
               (kill-buffer output-buf))))
       (delete-directory tmp t))))
+
+(ert-deftest orgwise-fallback-hl-link-registration ()
+  "Register fallback `hl:' link only when not already registered."
+  ;; When `hl' is absent, `orgwise-register-hl-link' registers it.
+  (let ((org-link-parameters (cl-remove "hl" org-link-parameters
+                                        :key #'car :test #'equal)))
+    (should-not (assoc "hl" org-link-parameters))
+    (should (orgwise-register-hl-link))
+    (let ((entry (assoc "hl" org-link-parameters)))
+      (should entry)
+      (should (plist-get (cdr entry) :face))
+      (should (plist-get (cdr entry) :export))
+      (should (plist-get (cdr entry) :follow))
+      (should (eq (funcall (plist-get (cdr entry) :face) "green")
+                  'orgwise-hl-green))
+      (should (equal (funcall (plist-get (cdr entry) :export)
+                              "green" "hello" 'html)
+                     "<mark class=\"orgwise-hl orgwise-hl-green\">hello</mark>"))
+      (should (equal (funcall (plist-get (cdr entry) :export)
+                              "green" "hello" 'ascii)
+                     "hello"))))
+  ;; When `hl' is already registered (e.g. by org-reader), do not overwrite it.
+  (let* ((sentinel-face (lambda (_path) 'bold))
+         (org-link-parameters
+          (cons (list "hl" :face sentinel-face)
+                (cl-remove "hl" org-link-parameters
+                           :key #'car :test #'equal))))
+    (should-not (orgwise-register-hl-link))
+    (should (eq (plist-get (cdr (assoc "hl" org-link-parameters)) :face)
+                sentinel-face))))
+
+(ert-deftest orgwise-author-highlight-region-splits-paragraphs ()
+  "Highlighting a multi-paragraph region splits cleanly across blank lines."
+  (with-temp-buffer
+    (org-mode)
+    (insert "First paragraph line one\nline two.\n\nSecond paragraph.\n\nThird.")
+    (orgwise-highlight-region (point-min) (point-max) "idea")
+    (should (equal (buffer-string)
+                   (concat "[[hl:green][First paragraph line one\nline two.]]\n\n"
+                           "[[hl:green][Second paragraph.]]\n\n"
+                           "[[hl:green][Third.]]")))
+    ;; Verify the parser reads all three highlights cleanly.
+    (let ((parsed (orgwise-parse-string (buffer-string))))
+      (should (= (length parsed) 3))
+      (should (equal (mapcar (lambda (h) (plist-get h :color)) parsed)
+                     '("green" "green" "green"))))))
+
+(ert-deftest orgwise-author-recolor-and-unhighlight ()
+  "Recolouring updates colour in place; unhighlighting unwraps link and optional note."
+  (with-temp-buffer
+    (org-mode)
+    (insert "Before [[hl:yellow][keep this]][fn:: a note] after.")
+    (goto-char (point-min))
+    (search-forward "keep")
+    (orgwise-recolor-highlight "reference")
+    (should (equal (buffer-string)
+                   "Before [[hl:blue][keep this]][fn:: a note] after."))
+    ;; Unhighlight without prefix arg preserves the note.
+    (goto-char (point-min))
+    (search-forward "keep")
+    (orgwise-unhighlight nil)
+    (should (equal (buffer-string)
+                   "Before keep this[fn:: a note] after.")))
+  ;; With prefix arg, unhighlight also removes the trailing inline note.
+  (with-temp-buffer
+    (org-mode)
+    (insert "Before [[hl:green][drop note too]][fn:: gone] after.")
+    (goto-char (point-min))
+    (search-forward "drop")
+    (orgwise-unhighlight t)
+    (should (equal (buffer-string)
+                   "Before drop note too after."))))
+
+(ert-deftest orgwise-set-color-updates-file-and-rejects-missing ()
+  "`orgwise-set-color' updates the Org file and rejects Missing highlights."
+  (orgwise-with-temp-home
+    (let ((file (orgwise-test-write
+                 "notes.org"
+                 "#+title: Notes\n\n[[hl:yellow][recolour me]]\n")))
+      (orgwise-index)
+      (let* ((hl (orgwise-test-find "recolour me"))
+             (id (plist-get hl :id))
+             (updated (orgwise-set-color id "purple")))
+        (should (equal (plist-get updated :color) "purple"))
+        (with-temp-buffer
+          (insert-file-contents file)
+          (should (string-match-p "\\[\\[hl:purple\\]\\[recolour me\\]\\]"
+                                  (buffer-string))))
+        ;; Delete the highlight from the file so it becomes Missing.
+        (orgwise-test-write "notes.org" "#+title: Notes\n\nNo highlights.\n")
+        (orgwise-index)
+        (should (plist-get (car (orgwise-highlights :include-missing t)) :missing))
+        (should-error (orgwise-set-color id "green") :type 'user-error)))))
+
+(ert-deftest orgwise-popup-note-validation-and-roundtrip ()
+  "Popup note editor preserves single newlines and rejects invalid syntax."
+  (orgwise-with-temp-home
+    (let ((file (orgwise-test-write
+                 "notes.org"
+                 "#+title: Notes\n\n[[hl:yellow][annotate me]]\n")))
+      (orgwise-index)
+      (let* ((hl (orgwise-test-find "annotate me"))
+             (id (plist-get hl :id)))
+        ;; Invalid notes are rejected with user-error, not silently stripped.
+        (should-error (orgwise-set-note id "line 1\n\nline 2") :type 'user-error)
+        (should-error (orgwise-set-note id "unbalanced [bracket") :type 'user-error)
+        (should-error (orgwise-set-note id "unbalanced bracket]") :type 'user-error)
+        (should-error (orgwise-set-note id "nested [[link]] here") :type 'user-error)
+        ;; Valid multiline note with balanced single-level brackets round-trips.
+        (let ((updated (orgwise-set-note id "line one [1]\nline two")))
+          (should (equal (plist-get updated :note) "line one [1]\nline two")))
+        (orgwise--reset-state)
+        (orgwise-index t)
+        (should (equal (plist-get (orgwise-test-find "annotate me") :note)
+                       "line one [1]\nline two"))
+        ;; Popup editor via `orgwise-edit-note' commits on C-c C-c and cancels on C-c C-k.
+        (let* ((refreshed nil)
+               (buf (orgwise-edit-note id (lambda () (setq refreshed t)))))
+          (should (buffer-live-p buf))
+          (with-current-buffer buf
+            (should (derived-mode-p 'orgwise-note-edit-mode))
+            (should (equal (buffer-string) "line one [1]\nline two"))
+            ;; Attempting to commit a blank line errors and keeps buffer open.
+            (erase-buffer)
+            (insert "bad\n\nnote")
+            (should-error (orgwise-note-edit-commit) :type 'user-error)
+            (should (buffer-live-p buf))
+            ;; Fix and commit.
+            (erase-buffer)
+            (insert "edited line 1\nedited line 2")
+            (orgwise-note-edit-commit))
+          (should-not (buffer-live-p buf))
+          (should refreshed)
+          (should (equal (plist-get (orgwise-test-find "annotate me") :note)
+                         "edited line 1\nedited line 2")))
+        ;; Cancel leaves note unchanged.
+        (let ((buf (orgwise-edit-note id)))
+          (with-current-buffer buf
+            (erase-buffer)
+            (insert "discarded")
+            (orgwise-note-edit-cancel))
+          (should-not (buffer-live-p buf))
+          (should (equal (plist-get (orgwise-test-find "annotate me") :note)
+                         "edited line 1\nedited line 2")))
+        ;; Reject editing a note on a Missing highlight.
+        (orgwise-test-write "notes.org" "#+title: Notes\n\nGone.\n")
+        (orgwise-index)
+        (should-error (orgwise-set-note id "new note") :type 'user-error)
+        (should-error (orgwise-edit-note id) :type 'user-error)
+        (ignore file)))))
+
+(ert-deftest orgwise-annotate-highlight-in-org-buffer ()
+  "`orgwise-annotate-highlight' opens popup editor and writes back to Org buffer."
+  (with-temp-buffer
+    (org-mode)
+    (insert "Text [[hl:green][highlighted]][fn:: old note] end.")
+    (goto-char (point-min))
+    (search-forward "highlighted")
+    (let ((edit-buf (orgwise-annotate-highlight)))
+      (should (buffer-live-p edit-buf))
+      (with-current-buffer edit-buf
+        (should (equal (buffer-string) "old note"))
+        (erase-buffer)
+        (insert "new line 1\nnew line 2")
+        (orgwise-note-edit-commit))
+      (should-not (buffer-live-p edit-buf)))
+    (should (equal (buffer-string)
+                   "Text [[hl:green][highlighted]][fn:: new line 1\nnew line 2] end."))))
 
 (provide 'orgwise-tests)
 ;;; orgwise-tests.el ends here

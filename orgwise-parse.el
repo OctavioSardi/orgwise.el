@@ -126,6 +126,35 @@ Return nil when TEXT is empty."
       (setq s (string-trim s))
       (unless (string-empty-p s) s))))
 
+(defun orgwise-validate-note (note)
+  "Validate NOTE for an inline `[fn:: ...]' footnote and return trimmed text.
+Return nil when NOTE is nil or whitespace-only.  Preserves single
+line breaks and balanced single-level `[...]' pairs.  Signals a
+`user-error' if NOTE contains blank lines, nested `[[' or `]]'
+sequences, nested brackets, or unbalanced `[' or `]' brackets."
+  (when (stringp note)
+    (let ((trimmed (string-trim note)))
+      (unless (string-empty-p trimmed)
+        (when (string-match-p "\n[ \t]*\n" trimmed)
+          (user-error "Note cannot contain blank lines"))
+        (when (string-match-p "\\[\\[\\|\\]\\]" trimmed)
+          (user-error "Note cannot contain nested `[[' or `]]' brackets"))
+        (let ((depth 0))
+          (dotimes (i (length trimmed))
+            (let ((ch (aref trimmed i)))
+              (cond
+               ((eq ch ?\[)
+                (setq depth (1+ depth))
+                (when (> depth 1)
+                  (user-error "Note cannot contain nested brackets")))
+               ((eq ch ?\])
+                (setq depth (1- depth))
+                (when (< depth 0)
+                  (user-error "Note contains unbalanced brackets"))))))
+          (unless (= depth 0)
+            (user-error "Note contains unbalanced brackets")))
+        trimmed))))
+
 (defun orgwise--prepare-org-buffer ()
   "Turn on Org in the current buffer without user mode hooks.
 Indexing must not run `org-mode-hook': a user hook may assume a
