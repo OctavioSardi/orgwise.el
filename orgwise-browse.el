@@ -218,7 +218,7 @@ filter the list.  \\[orgwise-browse-clear-filters] clears filters.
 (defun orgwise-browse ()
   "List indexed highlights."
   (interactive)
-  (orgwise--ensure)
+  (orgwise--maybe-sync-before-open)
   (let ((buf (get-buffer-create "*orgwise-browse*")))
     (with-current-buffer buf
       (orgwise-browse-mode)

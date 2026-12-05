@@ -28,6 +28,7 @@
 (defvar orgwise-files)
 (defvar orgwise-exclude-regexps)
 (defvar orgwise-inject-ids)
+(defvar orgwise-sync-before-open)
 (defvar orgwise-version)
 
 (defvar orgwise--highlights (make-hash-table :test #'equal)
@@ -568,6 +569,123 @@ Return the number of highlights newly marked missing."
             (setq missing (1+ missing))))
         (remhash file orgwise--files)))
     missing))
+
+(defun orgwise--watched-file-p (file)
+  "Return the truename of FILE when it belongs to Orgwise's watched set.
+A watched file is a readable Org file that is not excluded by
+`orgwise-exclude-regexps' and either lives under one of
+`orgwise-directories' (or `org-directory') or is listed in
+`orgwise-files'."
+  (when (and (stringp file)
+             (file-regular-p file)
+             (file-readable-p file)
+             (string-match-p "\\.org\\'" file)
+             (not (orgwise--excluded-file-p file)))
+    (let ((true (file-truename file)))
+      (when (or (cl-some
+                 (lambda (dir)
+                   (and (file-directory-p dir)
+                        (string-prefix-p
+                         (file-name-as-directory (file-truename dir))
+                         true)))
+                 (orgwise--scan-directories))
+                (cl-some
+                 (lambda (extra)
+                   (and (stringp extra)
+                        (file-exists-p extra)
+                        (equal (file-truename extra) true)))
+                 orgwise-files))
+        true))))
+
+;;;###autoload
+(defun orgwise-index-file (file &optional full)
+  "Incrementally index a single watched Org FILE.
+When FILE is not in Orgwise's watched set, do nothing and return
+nil.  With non-nil FULL, reparse even when the text hash matches.
+Return the per-file stats plist."
+  (orgwise--ensure)
+  (when-let ((true (orgwise--watched-file-p file)))
+    (let ((stats (orgwise--index-file true full)))
+      (unless (plist-get stats :unchanged)
+        (orgwise--save))
+      stats)))
+
+(defun orgwise--after-save ()
+  "Incrementally re-index the saved buffer when it is a watched Org file."
+  (when buffer-file-name
+    (condition-case err
+        (orgwise-index-file buffer-file-name)
+      (error
+       (message "Orgwise: auto-index skipped %s (%s)"
+                buffer-file-name (error-message-string err))))))
+
+;;;###autoload
+(define-minor-mode orgwise-auto-index-mode
+  "Automatically re-index watched Org files when they are saved."
+  :global t
+  :group 'orgwise
+  (if orgwise-auto-index-mode
+      (add-hook 'after-save-hook #'orgwise--after-save)
+    (remove-hook 'after-save-hook #'orgwise--after-save)))
+
+(defun orgwise--file-stat-fresh-p (file)
+  "Return non-nil when FILE's mtime and size match the cached metadata."
+  (let ((cached (gethash file orgwise--files)))
+    (when (and cached
+               (plist-get cached :mtime)
+               (plist-get cached :size)
+               (or (not orgwise-inject-ids)
+                   (plist-get cached :injected)))
+      (when-let ((attrs (file-attributes file)))
+        (and (equal (float-time (file-attribute-modification-time attrs))
+                    (plist-get cached :mtime))
+             (equal (file-attribute-size attrs)
+                    (plist-get cached :size)))))))
+
+;;;###autoload
+(defun orgwise-sync-freshness ()
+  "Sweep watched Org files by mtime and size, re-indexing only changes.
+Files whose modification time and byte size match cached metadata
+are skipped without reading or hashing.  Highlights from removed
+files are marked missing.  Return a plist with counts :files,
+:highlights, :new, :updated, :missing and :parsed."
+  (interactive)
+  (orgwise--ensure)
+  (let* ((files (orgwise--collect-files))
+         (before-file-count (hash-table-count orgwise--files))
+         (new 0)
+         (updated 0)
+         (missing 0)
+         (parsed 0))
+    (dolist (file files)
+      (unless (orgwise--file-stat-fresh-p file)
+        (condition-case err
+            (let ((stats (orgwise--index-file file nil)))
+              (setq new (+ new (or (plist-get stats :new) 0))
+                    updated (+ updated (or (plist-get stats :updated) 0))
+                    missing (+ missing (or (plist-get stats :missing) 0)))
+              (unless (plist-get stats :unchanged)
+                (setq parsed (1+ parsed))))
+          (error
+           (message "Orgwise: skipped %s (%s)" file (error-message-string err))))))
+    (let ((dropped-missing (orgwise--drop-absent-files files)))
+      (setq missing (+ missing dropped-missing))
+      (when (or (> parsed 0)
+                (> missing 0)
+                (/= (hash-table-count orgwise--files) before-file-count))
+        (orgwise--save)))
+    (list :files (length files)
+          :highlights (orgwise--active-count)
+          :new new
+          :updated updated
+          :missing missing
+          :parsed parsed)))
+
+(defun orgwise--maybe-sync-before-open ()
+  "Run `orgwise-sync-freshness' when `orgwise-sync-before-open' is non-nil."
+  (if (and (boundp 'orgwise-sync-before-open) orgwise-sync-before-open)
+      (orgwise-sync-freshness)
+    (orgwise--ensure)))
 
 ;;;###autoload
 (defun orgwise-index (&optional full)
