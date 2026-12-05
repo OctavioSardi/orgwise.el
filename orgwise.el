@@ -106,6 +106,14 @@ A one-character edit also matches when both strings have at least
   :type 'boolean
   :group 'orgwise)
 
+(defcustom orgwise-sync-before-open t
+  "When non-nil, run a fast freshness sweep before opening Orgwise views.
+Views such as `orgwise-review' and `orgwise-browse' check watched
+files by modification time and size, re-parsing only files that
+changed externally."
+  :type 'boolean
+  :group 'orgwise)
+
 (defcustom orgwise-color-aliases
   '(("pink" . "purple")
     ("magenta" . "purple")
