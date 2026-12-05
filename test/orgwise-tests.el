@@ -2212,6 +2212,247 @@
         (when-let ((buf (get-buffer "*orgwise-review*")))
           (kill-buffer buf))))))
 
+(ert-deftest orgwise-browse-live-preview-pane-and-toggle ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "preview.org"
+     (concat "#+title: Deep Systems\n"
+             "#+author: Ada Lovelace\n"
+             "#+filetags: :systems:\n\n"
+             "* Architecture :design:\n"
+             ":PROPERTIES:\n:URL: https://example.com/deep\n:END:\n"
+             "[[hl:green][First highlight with a very long passage for preview testing.]][fn:: Key insight]\n\n"
+             "[[hl:orange][Second highlight about actionable steps.]]\n"))
+    (orgwise-index)
+    (let* ((hl1 (orgwise-test-find "First highlight with a very long passage for preview testing."))
+           (hl2 (orgwise-test-find "Second highlight about actionable steps."))
+           (id1 (plist-get hl1 :id))
+           (orgwise-promote-backend 'plain)
+           (orgwise-promote-ensure-source-id nil))
+      (orgwise-add-tag id1 "curated")
+      (orgwise-promote hl1 "Deep Note")
+      (should (boundp 'orgwise-browse-preview))
+      (should orgwise-browse-preview)
+      (unwind-protect
+          (progn
+            (orgwise-browse)
+            (with-current-buffer "*orgwise-browse*"
+              ;; Move to row for id1 explicitly to be sort-order independent.
+              (goto-char (point-min))
+              (while (and (not (eobp))
+                          (not (equal (tabulated-list-get-id) id1)))
+                (forward-line 1))
+              (run-hooks 'post-command-hook)
+              (let ((pbuf (get-buffer "*orgwise-browse-preview*")))
+                (should (buffer-live-p pbuf))
+                (let ((txt (with-current-buffer pbuf (buffer-string))))
+                  (should (string-match-p "First highlight with a very long passage" txt))
+                  (should (string-match-p "Key insight" txt))
+                  (should (string-match-p "green (Idea)" txt))
+                  (should (string-match-p "Source: Architecture" txt))
+                  (should (string-match-p "Ada Lovelace" txt))
+                  (should (string-match-p "https://example.com/deep" txt))
+                  (should (string-match-p "plain:" txt))
+                  (should (string-match-p "Org tags:.*systems" txt))
+                  (should (string-match-p "Review tags:.*curated" txt))
+                  (should (string-match-p "Schedule:" txt))))
+              ;; Move to hl2 and verify preview updates.
+              (goto-char (point-min))
+              (while (and (not (eobp))
+                          (not (equal (tabulated-list-get-id) (plist-get hl2 :id))))
+                (forward-line 1))
+              (run-hooks 'post-command-hook)
+              (let ((txt (with-current-buffer "*orgwise-browse-preview*"
+                           (buffer-string))))
+                (should (string-match-p "Second highlight about actionable steps" txt))
+                (should (string-match-p "orange (Action)" txt)))
+              ;; Toggle preview off and back on.
+              (orgwise-browse-toggle-preview)
+              (should-not (get-buffer-window "*orgwise-browse-preview*"))
+              (orgwise-browse-toggle-preview)
+              (should (buffer-live-p (get-buffer "*orgwise-browse-preview*")))))
+        (when-let ((buf (get-buffer "*orgwise-browse*")))
+          (kill-buffer buf))
+        (when-let ((pbuf (get-buffer "*orgwise-browse-preview*")))
+          (kill-buffer pbuf))))))
+
+(ert-deftest orgwise-browse-marking-and-bulk-actions ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "bulk.org"
+     (concat "#+title: Bulk Book\n\n"
+             "* Chapter 1\n"
+             "[[hl:yellow][Bulk highlight one.]][fn:: Note one]\n\n"
+             "[[hl:green][Bulk highlight two.]]\n\n"
+             "[[hl:blue][Bulk highlight three.]]\n"))
+    (orgwise-index)
+    (let* ((hl1 (orgwise-test-find "Bulk highlight one."))
+           (hl2 (orgwise-test-find "Bulk highlight two."))
+           (hl3 (orgwise-test-find "Bulk highlight three."))
+           (id1 (plist-get hl1 :id))
+           (id2 (plist-get hl2 :id))
+           (id3 (plist-get hl3 :id))
+           (orgwise-browse-preview nil))
+      (unwind-protect
+          (progn
+            (orgwise-browse)
+            (with-current-buffer "*orgwise-browse*"
+              ;; Mark all, then unmark all.
+              (orgwise-browse-mark-all)
+              (should (= (hash-table-count orgwise-browse--marked) 3))
+              (orgwise-browse-unmark-all)
+              (should (= (hash-table-count orgwise-browse--marked) 0))
+              ;; Mark id1 and id2 specifically.
+              (dolist (target (list id1 id2))
+                (goto-char (point-min))
+                (while (and (not (eobp))
+                            (not (equal (tabulated-list-get-id) target)))
+                  (forward-line 1))
+                (orgwise-browse-mark))
+              (should (= (hash-table-count orgwise-browse--marked) 2))
+              (should (gethash id1 orgwise-browse--marked))
+              (should (gethash id2 orgwise-browse--marked))
+              (should-not (gethash id3 orgwise-browse--marked))
+              ;; Bulk add & remove Review Tags.
+              (orgwise-browse-bulk-add-tag "batch")
+              (should (member "batch" (plist-get (orgwise--public id1) :review-tags)))
+              (should (member "batch" (plist-get (orgwise--public id2) :review-tags)))
+              (should-not (member "batch" (plist-get (orgwise--public id3) :review-tags)))
+              (orgwise-browse-bulk-remove-tag "batch")
+              (should-not (member "batch" (plist-get (orgwise--public id1) :review-tags)))
+              (should-not (member "batch" (plist-get (orgwise--public id2) :review-tags)))
+              ;; Bulk export (Org, Markdown, JSON).
+              (let ((org-out (expand-file-name "bulk.org-export" (orgwise-store-directory)))
+                    (md-out (expand-file-name "bulk.md-export" (orgwise-store-directory)))
+                    (json-out (expand-file-name "bulk.json-export" (orgwise-store-directory))))
+                (orgwise-browse-bulk-export 'org org-out)
+                (orgwise-browse-bulk-export 'markdown md-out)
+                (orgwise-browse-bulk-export 'json json-out)
+                (let ((org-txt (with-temp-buffer (insert-file-contents org-out) (buffer-string)))
+                      (md-txt (with-temp-buffer (insert-file-contents md-out) (buffer-string)))
+                      (json-data (json-read-file json-out)))
+                  (should (string-match-p "Bulk highlight one" org-txt))
+                  (should (string-match-p "Bulk highlight two" org-txt))
+                  (should-not (string-match-p "Bulk highlight three" org-txt))
+                  (should (string-match-p "Bulk highlight one" md-txt))
+                  (should (string-match-p "Bulk highlight two" md-txt))
+                  (should (= (length (alist-get 'highlights json-data)) 2))))
+              ;; Bulk launch scoped review.
+              (orgwise-browse-review-marked)
+              (with-current-buffer "*orgwise-review*"
+                (let ((ids (plist-get orgwise-review--scope :ids)))
+                  (should (= (length ids) 2))
+                  (should (member id1 ids))
+                  (should (member id2 ids))))
+              ;; Bulk launch scoped digest (stubbing orgwise-digest when bound).
+              (with-current-buffer "*orgwise-browse*"
+                (let (digest-scope)
+                  (cl-letf (((symbol-function 'orgwise-digest)
+                             (lambda (&optional scope) (setq digest-scope scope))))
+                    (orgwise-browse-digest-marked))
+                  (should (= (length (plist-get digest-scope :ids)) 2)))
+                ;; Bulk mute & bulk unmute.
+                (orgwise-browse-bulk-mute)
+                (should (plist-get (orgwise--public id1) :muted))
+                (should (plist-get (orgwise--public id2) :muted))
+                (should-not (plist-get (orgwise--public id3) :muted))
+                (orgwise-browse-toggle-muted)
+                (dolist (target (list id1 id2))
+                  (goto-char (point-min))
+                  (while (and (not (eobp))
+                              (not (equal (tabulated-list-get-id) target)))
+                    (forward-line 1))
+                  (orgwise-browse-mark))
+                (orgwise-browse-bulk-unmute)
+                (should-not (plist-get (orgwise--public id1) :muted))
+                (should-not (plist-get (orgwise--public id2) :muted)))))
+        (dolist (name '("*orgwise-browse*" "*orgwise-browse-preview*" "*orgwise-review*"))
+          (when-let ((buf (get-buffer name)))
+            (kill-buffer buf)))))))
+
+(ert-deftest orgwise-browse-single-row-actions-and-at-point ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "single.org"
+     (concat "#+title: Single Row\n\n"
+             "* Notes\n"
+             "[[hl:yellow][Single row highlight text.]]\n"))
+    (orgwise-index)
+    (let ((orgwise-browse-preview nil))
+      (unwind-protect
+          (progn
+            (orgwise-browse)
+            (with-current-buffer "*orgwise-browse*"
+              (goto-char (point-min))
+              ;; Verify keymap bindings.
+              (should (eq (lookup-key orgwise-browse-mode-map (kbd "t")) #'orgwise-browse-tag))
+              (should (eq (lookup-key orgwise-browse-mode-map (kbd "n")) #'orgwise-browse-edit-note))
+              (should (eq (lookup-key orgwise-browse-mode-map (kbd "c")) #'orgwise-browse-recolor))
+              (should (eq (lookup-key orgwise-browse-mode-map (kbd "C")) #'orgwise-browse-filter-color))
+              (should (eq (lookup-key orgwise-browse-mode-map (kbd ".")) #'orgwise-act))
+              (should (eq (lookup-key orgwise-browse-mode-map (kbd "a")) #'orgwise-act))
+              ;; Verify orgwise-highlight-at-point resolves cleanly.
+              (let ((hl (orgwise-highlight-at-point)))
+                (should hl)
+                (should (equal (plist-get hl :text) "Single row highlight text.")))
+              ;; Verify single-row recolour (c).
+              (orgwise-browse-recolor "green")
+              (should (equal (plist-get (orgwise-highlight-at-point) :color) "green"))
+              ;; Verify unified Review Tag editing (t).
+              (cl-letf (((symbol-function 'completing-read-multiple)
+                         (lambda (&rest _) '("alpha" "beta"))))
+                (orgwise-browse-tag))
+              (let ((tags (plist-get (orgwise-highlight-at-point) :review-tags)))
+                (should (member "alpha" tags))
+                (should (member "beta" tags)))))
+        (when-let ((buf (get-buffer "*orgwise-browse*")))
+          (kill-buffer buf))))))
+
+(ert-deftest orgwise-search-consult-live-preview-and-fallback ()
+  (orgwise-with-temp-home
+    (let ((file (orgwise-test-write
+                 "consult.org"
+                 (concat "#+title: Consult Book\n\n"
+                         "* Ideas\n"
+                         "[[hl:green][Consult preview target highlight.]]\n"))))
+      (orgwise-index)
+      ;; 1. Consult live preview path via cl-letf stub.
+      (let ((captured-state nil)
+            (preview-saw-file nil)
+            (preview-saw-text nil)
+            (orig-buf (current-buffer)))
+        (cl-letf (((symbol-function 'consult--read)
+                   (lambda (candidates &rest plist)
+                     (setq captured-state (plist-get plist :state))
+                     (should (functionp captured-state))
+                     (let ((cand (car candidates)))
+                       (funcall captured-state 'setup nil)
+                       (funcall captured-state 'preview cand)
+                       (let ((vis (find-buffer-visiting file)))
+                         (setq preview-saw-file (buffer-live-p vis))
+                         (when vis
+                           (with-current-buffer vis
+                             (setq preview-saw-text
+                                   (looking-at-p (regexp-quote "[[hl:green][Consult preview target"))))))
+                       (funcall captured-state 'exit nil)
+                       cand))))
+          (orgwise-search))
+        (should preview-saw-file)
+        (should preview-saw-text)
+        (should (equal (buffer-file-name) (file-truename file)))
+        (when-let ((vis (find-buffer-visiting file)))
+          (kill-buffer vis))
+        (set-buffer orig-buf))
+      ;; 2. Plain completing-read fallback when consult--read is absent.
+      (cl-letf (((symbol-function 'consult--read) nil)
+                ((symbol-function 'completing-read)
+                 (lambda (_prompt collection &rest _)
+                   (caar collection))))
+        (orgwise-search)
+        (should (equal (buffer-file-name) (file-truename file)))
+        (when-let ((vis (find-buffer-visiting file)))
+          (kill-buffer vis))))))
+
 (ert-deftest orgwise-digest-renders-limit-and-close-safety ()
   (orgwise-with-temp-home
     (orgwise-test-write

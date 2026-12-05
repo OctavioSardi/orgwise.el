@@ -890,6 +890,45 @@ this returns the whole due set."
 
 (declare-function consult--read "consult" (candidates &rest options))
 
+(defun orgwise--consult-preview-state (alist)
+  "Return a Consult `:state' preview function for highlight ALIST.
+ALIST maps completion candidate strings to highlight ids."
+  (let ((orig-win (selected-window))
+        (orig-buf (current-buffer))
+        (orig-pt (point))
+        (temp-bufs nil))
+    (lambda (action cand)
+      (pcase action
+        ('setup
+         (setq orig-win (selected-window)
+               orig-buf (current-buffer)
+               orig-pt (point)
+               temp-bufs nil))
+        ('preview
+         (when (stringp cand)
+           (let* ((id (cdr (assoc (substring-no-properties cand) alist)))
+                  (hl (and id (orgwise--public id)))
+                  (file (and hl (plist-get hl :file))))
+             (when (and file (file-exists-p file))
+               (let* ((existing (find-buffer-visiting file))
+                      (buf (or existing (find-file-noselect file t))))
+                 (unless existing
+                   (cl-pushnew buf temp-bufs :test #'eq))
+                 (when (window-live-p orig-win)
+                   (set-window-buffer orig-win buf))
+                 (with-current-buffer buf
+                   (orgwise--goto-highlight hl)
+                   (when (window-live-p orig-win)
+                     (set-window-point orig-win (point)))))))))
+        ((or 'exit 'return)
+         (when (and (window-live-p orig-win) (buffer-live-p orig-buf))
+           (set-window-buffer orig-win orig-buf)
+           (set-window-point orig-win orig-pt))
+         (dolist (buf temp-bufs)
+           (when (buffer-live-p buf)
+             (kill-buffer buf)))
+         (setq temp-bufs nil))))))
+
 (defun orgwise--read-id (&optional prompt)
   "Read a highlight id with completion.  PROMPT defaults to \"Highlight: \"."
   (orgwise--ensure)
@@ -903,7 +942,8 @@ this returns the whole due set."
                (consult--read (mapcar #'car alist)
                               :prompt (or prompt "Highlight: ")
                               :require-match t
-                              :sort nil)
+                              :sort nil
+                              :state (orgwise--consult-preview-state alist))
              (completing-read (or prompt "Highlight: ") alist nil t))))
       (cdr (assoc (substring-no-properties choice) alist)))))
 
