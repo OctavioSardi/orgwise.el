@@ -297,6 +297,11 @@ invokes `org-capture' with this template key."
   :type '(choice (const :tag "Plain Org fallback" nil) string)
   :group 'orgwise)
 
+(defcustom orgwise-browse-preview t
+  "When non-nil, open a live preview pane alongside `orgwise-browse'."
+  :type 'boolean
+  :group 'orgwise)
+
 (defface orgwise-hl-yellow
   '((((class color) (min-colors 88) (background dark))
      :background "#d79921" :foreground "#282828")
