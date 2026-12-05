@@ -654,14 +654,18 @@ and :missing."
               :lapses (or (plist-get rv :lapses) 0)
               :last-review (plist-get rv :last-review)
               :muted (and (plist-get rv :muted) t)
-              :hotd-count (or (plist-get rv :hotd-count) 0))))))
+              :hotd-count (or (plist-get rv :hotd-count) 0)
+              :promoted-to (copy-sequence (gethash id orgwise--promotions)))))))
 
-(defun orgwise--all-public (&optional include-missing)
+(defun orgwise--all-public (&optional include-missing include-pruned)
   "Return public plists of every highlight.
-Missing highlights are omitted unless INCLUDE-MISSING is non-nil."
+Missing highlights are omitted unless INCLUDE-MISSING is non-nil.
+Pruned and relinked highlights are omitted unless INCLUDE-PRUNED
+is non-nil."
   (let (out)
     (maphash (lambda (id hl)
-               (when (or include-missing (not (plist-get hl :missing)))
+               (when (and (or include-pruned (not (gethash id orgwise--pruned)))
+                          (or include-missing (not (plist-get hl :missing))))
                  (push (orgwise--public id) out)))
              orgwise--highlights)
     (sort out
@@ -713,13 +717,14 @@ Each plist has :id, :text, :color, :note, :source-title,
 as a float.  This does not rescan; call `orgwise-index' to refresh."
   (orgwise--ensure)
   (let ((include-muted (plist-get filters :include-muted))
-        (include-missing (plist-get filters :include-missing)))
+        (include-missing (plist-get filters :include-missing))
+        (include-pruned (plist-get filters :include-pruned)))
     (cl-remove-if-not
      (lambda (hl)
        (and (or include-muted (not (plist-get hl :muted)))
             (or include-missing (not (plist-get hl :missing)))
             (orgwise--filter-p hl filters)))
-     (orgwise--all-public include-missing))))
+     (orgwise--all-public include-missing include-pruned))))
 
 ;;;###autoload
 (defun orgwise-random ()
@@ -1222,10 +1227,31 @@ Ordering is deterministic by (timestamp, host, seq)."
       ('relink
        (let* ((from (plist-get event :from))
               (to (plist-get event :to))
-              (old-card (gethash from orgwise--reviews)))
-         (when (and from to)
+              (old-card (gethash from orgwise--reviews))
+              (new-card (gethash to orgwise--reviews))
+              (old-promos (gethash from orgwise--promotions))
+              (new-promos (gethash to orgwise--promotions)))
+         (when (and from to (not (equal from to)))
            (when old-card
-             (puthash to (copy-sequence old-card) orgwise--reviews))
+             (let ((merged (copy-sequence old-card)))
+               (when new-card
+                 (setq merged
+                       (plist-put merged :tags
+                                  (orgwise--uniq
+                                   (append (plist-get old-card :tags)
+                                           (plist-get new-card :tags)))))
+                 (setq merged
+                       (plist-put merged :muted
+                                  (or (plist-get old-card :muted)
+                                      (plist-get new-card :muted))))
+                 (setq merged
+                       (plist-put merged :hotd-count
+                                  (+ (or (plist-get old-card :hotd-count) 0)
+                                     (or (plist-get new-card :hotd-count) 0)))))
+               (puthash to merged orgwise--reviews)))
+           (when (or old-promos new-promos)
+             (puthash to (orgwise--uniq (append old-promos new-promos))
+                      orgwise--promotions))
            (puthash from t orgwise--pruned)
            (puthash from to orgwise--relinks))))
       ('prune
