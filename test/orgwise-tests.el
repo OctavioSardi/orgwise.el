@@ -29,6 +29,8 @@
           (orgwise-import-style 'flow)
           (orgwise-kindle-color "yellow")
           (orgwise-kindle-note-color "blue")
+          (orgwise-host-id "test-host")
+          (orgwise-now-function nil)
           (org-directory org-dir))
      (make-directory org-dir t)
      (unwind-protect
@@ -551,6 +553,227 @@
   (should (eq (lookup-key orgwise-review-mode-map "h") #'orgwise-review-hard))
   (should (eq (lookup-key orgwise-review-mode-map "e") #'orgwise-review-easy))
   (should (eq (lookup-key orgwise-browse-mode-map (kbd "RET")) #'orgwise-browse-open)))
+
+(ert-deftest orgwise-host-id-and-clock-seam ()
+  (orgwise-with-temp-home
+    (let ((orgwise-host-id "laptop-1")
+          (orgwise-now-function (lambda () (encode-time 30 15 10 5 6 2026 t))))
+      (should (equal (orgwise-today) "2026-06-05"))
+      (should (equal (orgwise--host-id) "laptop-1"))
+      (should (string-suffix-p "events/laptop-1.eld" (orgwise-host-journal-file))))))
+
+(ert-deftest orgwise-portable-source-keys-and-json ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "sub/url-and-id.org"
+     (concat "* With URL\n:PROPERTIES:\n:ID: id-ignored\n:URL: https://example.com/a\n:END:\n\n"
+             "[[hl:green][from url]]\n\n"
+             "* With Org ID\n:PROPERTIES:\n:ID: 1234-abcd\n:END:\n\n"
+             "[[hl:blue][from org id]]\n\n"
+             "* Plain Heading\n[[hl:yellow][from rel path]]\n"))
+    (let* ((outside-dir (make-temp-file "orgwise-outside" t))
+           (outside-file (expand-file-name "outside.org" outside-dir))
+           (orgwise-files (list outside-file))
+           (json-file (expand-file-name "out.json" orgwise-directory)))
+      (unwind-protect
+          (progn
+            (with-temp-file outside-file
+              (insert "* Outside\n[[hl:aqua][from outside]]\n"))
+            (orgwise-index t)
+            (should (equal (plist-get (orgwise-test-find "from url") :source-key)
+                           "https://example.com/a"))
+            (should (equal (plist-get (orgwise-test-find "from org id") :source-key)
+                           "org-id:1234-abcd"))
+            (should (equal (plist-get (orgwise-test-find "from rel path") :source-key)
+                           "rel:sub/url-and-id.org"))
+            (should (equal (plist-get (orgwise-test-find "from outside") :source-key)
+                           "file:outside.org"))
+            (orgwise-export-json json-file)
+            (let* ((parsed (json-read-file json-file))
+                   (hls (append (alist-get 'highlights parsed) nil))
+                   (rel-hl (cl-find "from rel path" hls
+                                    :key (lambda (h) (alist-get 'text h))
+                                    :test #'equal)))
+              (should (equal (alist-get 'source_key rel-hl) "rel:sub/url-and-id.org"))))
+        (delete-directory outside-dir t)))))
+
+(ert-deftest orgwise-journal-appends-path-free-events ()
+  (orgwise-with-temp-home
+    (let ((orgwise-host-id "desk")
+          (orgwise-now-function (lambda () (encode-time 0 0 12 10 5 2026 t))))
+      (orgwise-test-write "notes.org" "* T\n[[hl:green][journalled passage]]\n")
+      (orgwise-index t)
+      (let* ((id (plist-get (orgwise-test-find "journalled passage") :id))
+             (jfile (orgwise-host-journal-file "desk")))
+        (orgwise-grade id 'good "2026-05-10")
+        (orgwise-add-tag id "craft")
+        (orgwise-mute id)
+        (orgwise-unmute id)
+        (orgwise-hotd "2026-05-10")
+        (should (file-readable-p jfile))
+        (let* ((raw (with-temp-buffer
+                      (insert-file-contents jfile)
+                      (buffer-string)))
+               (lines (split-string raw "\n" t)))
+          (should (= (length lines) 5))
+          ;; Must never contain absolute vault or store paths.
+          (should-not (string-match-p (regexp-quote (car orgwise-directories)) raw))
+          (should-not (string-match-p (regexp-quote orgwise-directory) raw))
+          (let ((events (mapcar #'read lines)))
+            (should (equal (mapcar (lambda (e) (plist-get e :type)) events)
+                           '(grade tag-add mute unmute hotd-pick)))
+            (should (equal (mapcar (lambda (e) (plist-get e :seq)) events)
+                           '(1 2 3 4 5)))
+            (should (equal (plist-get (car events) :id) "desk:1"))
+            (should (equal (plist-get (car events) :host) "desk"))))))))
+
+(ert-deftest orgwise-multi-host-replay-merges-deterministically ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "shared.org"
+     (concat "* Book\n:PROPERTIES:\n:ID: book-1\n:END:\n\n"
+             "[[hl:green][first idea]]\n\n"
+             "[[hl:blue][second idea]]\n"))
+    (orgwise-index t)
+    (let ((id1 (plist-get (orgwise-test-find "first idea") :id))
+          (id2 (plist-get (orgwise-test-find "second idea") :id)))
+      ;; Host alpha grades id1 on May 10 and mutes id2.
+      (let ((orgwise-host-id "alpha")
+            (orgwise-now-function (lambda () (encode-time 0 0 10 10 5 2026 t))))
+        (orgwise-grade id1 'good "2026-05-10")
+        (orgwise-mute id2))
+      ;; Host beta grades id1 on May 11 and tags id2.
+      (let ((orgwise-host-id "beta")
+            (orgwise-now-function (lambda () (encode-time 0 0 10 11 5 2026 t))))
+        (orgwise-grade id1 'good "2026-05-11")
+        (orgwise-add-tag id2 "focus"))
+      ;; Reset and replay from disk.
+      (orgwise--reset-state)
+      (orgwise--ensure)
+      (orgwise--replay-journal)
+      (let ((h1 (orgwise-test-find "first idea"))
+            (h2 (orgwise-test-find "second idea")))
+        (should (= (plist-get h1 :repetitions) 2))
+        (should (= (plist-get h1 :interval) 6))
+        (should (equal (plist-get h1 :due) "2026-05-17"))
+        (should (plist-get h2 :muted))
+        (should (member "focus" (plist-get h2 :review-tags)))))))
+
+(ert-deftest orgwise-compensating-undo-reverses-without-rewriting ()
+  (orgwise-with-temp-home
+    (let ((orgwise-host-id "laptop")
+          (orgwise-now-function (lambda () (encode-time 0 0 12 10 5 2026 t))))
+      (orgwise-test-write "u.org" "* T\n[[hl:green][undoable idea]]\n")
+      (orgwise-index t)
+      (let* ((id (plist-get (orgwise-test-find "undoable idea") :id))
+             (jfile (orgwise-host-journal-file "laptop"))
+             (ev-grade (orgwise-journal-append 'grade :hid id :grade 'good :date "2026-05-10"))
+             (ev-mute (orgwise-journal-append 'mute :hid id))
+             (ev-tag (orgwise-journal-append 'tag-add :hid id :tag "temp"))
+             (before-lines (length (split-string (with-temp-buffer
+                                                   (insert-file-contents jfile)
+                                                   (buffer-string))
+                                                 "\n" t))))
+        (should (= before-lines 3))
+        (should (= (plist-get (orgwise-test-find "undoable idea") :repetitions) 1))
+        (should (plist-get (orgwise-test-find "undoable idea") :muted))
+        (should (member "temp" (plist-get (orgwise-test-find "undoable idea") :review-tags)))
+        ;; Undo mute and tag, then grade.
+        (orgwise-undo (plist-get ev-mute :id))
+        (orgwise-undo (plist-get ev-tag :id))
+        (orgwise-undo (plist-get ev-grade :id))
+        (let ((after-lines (length (split-string (with-temp-buffer
+                                                   (insert-file-contents jfile)
+                                                   (buffer-string))
+                                                 "\n" t)))
+              (hl (orgwise-test-find "undoable idea")))
+          ;; Journal only grew; never rewritten or truncated.
+          (should (= after-lines 6))
+          (should (= (plist-get hl :repetitions) 0))
+          (should-not (plist-get hl :muted))
+          (should-not (member "temp" (plist-get hl :review-tags))))))))
+
+(ert-deftest orgwise-cache-delete-rebuilds-with-zero-history-loss ()
+  (orgwise-with-temp-home
+    (let ((orgwise-host-id "workstation")
+          (orgwise-now-function (lambda () (encode-time 0 0 12 10 5 2026 t))))
+      (orgwise-test-write "book.org" "* Chapter\n:PROPERTIES:\n:ID: ch-1\n:END:\n\n[[hl:green][durable memory]]\n")
+      (orgwise-index t)
+      (let* ((id (plist-get (orgwise-test-find "durable memory") :id))
+             (cfile (orgwise-cache-file))
+             (file-info (gethash (file-truename (expand-file-name "book.org" (car orgwise-directories)))
+                                 orgwise--files)))
+        ;; Cache stores mtime, size, and hash.
+        (should (file-readable-p cfile))
+        (should (plist-get file-info :hash))
+        (should (plist-get file-info :mtime))
+        (should (integerp (plist-get file-info :size)))
+        ;; Perform durable mutations.
+        (orgwise-grade id 'good "2026-05-10")
+        (orgwise-add-tag id "deep")
+        ;; Delete the local cache completely and reset memory.
+        (delete-file cfile)
+        (should-not (file-exists-p cfile))
+        (orgwise--reset-state)
+        ;; Rebuild from Org files + events/*.eld.
+        (orgwise-index)
+        (should (file-readable-p cfile))
+        (let ((hl (orgwise-test-find "durable memory")))
+          (should (equal (plist-get hl :id) id))
+          (should (= (plist-get hl :repetitions) 1))
+          (should (equal (plist-get hl :due) "2026-05-11"))
+          (should (member "deep" (plist-get hl :review-tags)))
+          (should (= (orgwise-review-streak "2026-05-10") 1)))))))
+
+(ert-deftest orgwise-v1-store-migrates-losslessly ()
+  (orgwise-with-temp-home
+    (let* ((orgwise-host-id "mig-host")
+           (orgwise-now-function (lambda () (encode-time 0 0 12 17 5 2026 t)))
+           (file (orgwise-test-write "v1.org" "* V1\n[[hl:green][first]]\n[[hl:blue][second]]\n"))
+           (v1-store (orgwise-store-file))
+           (v1-data
+            (list :version 1
+                  :package "0.1.0"
+                  :saved "2026-05-17T10:00:00"
+                  :files (list (list :file file :hash "abc" :injected nil))
+                  :highlights
+                  (list (list :id "h1" :text "first" :color "green" :file file
+                              :pos 10 :line 2 :first-seen "2026-05-01" :missing nil)
+                        (list :id "h2" :text "second" :color "blue" :file file
+                              :pos 30 :line 3 :first-seen "2026-05-01" :missing nil))
+                  :reviews
+                  (list (list :id "h1" :ease 2.6 :interval 15 :repetitions 3
+                              :due "2026-06-01" :last-review "2026-05-17" :lapses 1
+                              :muted nil :tags '("insight") :hotd-count 2
+                              :last-hotd "2026-05-10")
+                        (list :id "h2" :ease 2.5 :interval 0 :repetitions 0
+                              :due "2026-05-01" :last-review nil :lapses 0
+                              :muted t :tags nil :hotd-count 0 :last-hotd nil))
+                  :reviewed-days '(("2026-05-17" . 2) ("2026-05-16" . 1))
+                  :hotd '(:date "2026-05-17" :id "h1"))))
+      (make-directory orgwise-directory t)
+      (with-temp-file v1-store
+        (pp v1-data (current-buffer)))
+      ;; Trigger automatic migration on first load.
+      (let* ((all (orgwise-highlights :include-muted t))
+             (h1 (cl-find "h1" all :key (lambda (h) (plist-get h :id)) :test #'equal))
+             (h2 (cl-find "h2" all :key (lambda (h) (plist-get h :id)) :test #'equal))
+             (jfile (orgwise-host-journal-file "mig-host")))
+        (should-not (file-exists-p v1-store))
+        (should (file-readable-p (concat v1-store ".v1.bak")))
+        (should (file-readable-p jfile))
+        (should (= (plist-get h1 :repetitions) 3))
+        (should (= (plist-get h1 :interval) 15))
+        (should (= (plist-get h1 :lapses) 1))
+        (should (equal (plist-get h1 :due) "2026-06-01"))
+        (should (member "insight" (plist-get h1 :review-tags)))
+        (should (= (plist-get h1 :hotd-count) 2))
+        (should (plist-get h2 :muted))
+        (should (= (orgwise-review-streak "2026-05-17") 2))
+        (should (equal (plist-get (orgwise-hotd "2026-05-17") :id) "h1"))
+        ;; Ensure journal has no absolute file paths.
+        (let ((raw (with-temp-buffer (insert-file-contents jfile) (buffer-string))))
+          (should-not (string-match-p (regexp-quote (car orgwise-directories)) raw)))))))
 
 (provide 'orgwise-tests)
 ;;; orgwise-tests.el ends here

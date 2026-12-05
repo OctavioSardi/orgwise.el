@@ -145,12 +145,8 @@ the current date, YYYY-MM-DD.  Signals when ID is unknown."
   (orgwise--ensure)
   (unless (gethash id orgwise--highlights)
     (user-error "Unknown highlight: %s" id))
-  (let* ((today (or today (orgwise-today)))
-         (card (or (gethash id orgwise--reviews) (orgwise--new-review today)))
-         (next (orgwise-sm2-apply card grade today)))
-    (puthash id next orgwise--reviews)
-    (orgwise--record-review-day today)
-    (orgwise--save)
+  (let ((today (or today (orgwise-today))))
+    (orgwise-journal-append 'grade :hid id :grade grade :date today)
     (orgwise--public id)))
 
 (defun orgwise--set-muted (id muted)
@@ -158,13 +154,8 @@ the current date, YYYY-MM-DD.  Signals when ID is unknown."
   (orgwise--ensure)
   (unless (gethash id orgwise--highlights)
     (user-error "Unknown highlight: %s" id))
-  (let* ((today (orgwise-today))
-         (card (or (gethash id orgwise--reviews) (orgwise--new-review today)))
-         (copy (copy-sequence card)))
-    (setq copy (plist-put copy :muted (and muted t)))
-    (puthash id copy orgwise--reviews)
-    (orgwise--save)
-    (orgwise--public id)))
+  (orgwise-journal-append (if muted 'mute 'unmute) :hid id)
+  (orgwise--public id))
 
 ;;;###autoload
 (defun orgwise-mute (id)
@@ -186,13 +177,8 @@ The Org file is unchanged.  Return the public plist."
     (user-error "Unknown highlight: %s" id))
   (unless (and (stringp tag) (string-match-p "\\`[[:alnum:]_@#%]+\\'" tag))
     (user-error "Not an Org tag: %s" tag))
-  (let* ((card (or (gethash id orgwise--reviews) (orgwise--new-review (orgwise-today))))
-         (tags (orgwise--uniq (append (plist-get card :tags) (list tag))))
-         (copy (copy-sequence card)))
-    (setq copy (plist-put copy :tags tags))
-    (puthash id copy orgwise--reviews)
-    (orgwise--save)
-    (orgwise--public id)))
+  (orgwise-journal-append 'tag-add :hid id :tag tag)
+  (orgwise--public id))
 
 (defun orgwise-review-queue (&optional today)
   "Return the ids to review on TODAY, in session order.
@@ -589,8 +575,7 @@ DATE is chosen."
                                   (orgwise--impression-alist)))))
     (when id
       (unless (and sticky (equal id sticky) (orgwise--available-p sticky))
-        (orgwise--remember-hotd date id)
-        (orgwise--save))
+        (orgwise-journal-append 'hotd-pick :date date :hid id))
       (orgwise--public id))))
 
 (defun orgwise--format-hotd (hl)

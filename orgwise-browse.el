@@ -290,6 +290,7 @@ KEYFN returns a string or a list of strings."
         (cons "note" (plist-get hl :note))
         (cons "source_title" (plist-get hl :source-title))
         (cons "source_url" (plist-get hl :source-url))
+        (cons "source_key" (plist-get hl :source-key))
         (cons "author" (plist-get hl :author))
         (cons "file" (plist-get hl :file))
         (cons "heading" (or (plist-get hl :heading) []))
