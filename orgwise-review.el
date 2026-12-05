@@ -35,6 +35,7 @@
 (defvar orgwise--reviews)
 (defvar orgwise--reviewed-days)
 (defvar orgwise--hotd)
+(defvar orgwise--last-event-id)
 
 (defconst orgwise-sm2-default-ease 2.5
   "Ease factor of a highlight that has never been reviewed.")
@@ -117,6 +118,17 @@ multiplies by `orgwise-sm2-easy-bonus'."
             :tags (plist-get card :tags)
             :hotd-count (or (plist-get card :hotd-count) 0)
             :last-hotd (plist-get card :last-hotd)))))
+
+(declare-function orgwise-color-display-label "orgwise-parse" (color))
+(declare-function orgwise-act "orgwise-actions" ())
+(declare-function orgwise-set-color "orgwise-author" (id color))
+
+(defun orgwise--format-interval (days)
+  "Format interval DAYS concisely, such as \"6d\", \"2mo\", or \"1y\"."
+  (cond
+   ((< days 30) (format "%dd" days))
+   ((< days 365) (format "%dmo" (max 1 (round days 30.0))))
+   (t (format "%dy" (max 1 (round days 365.0))))))
 
 (defun orgwise-preview-interval (hl grade &optional today)
   "Preview the next interval and due date for HL under GRADE on TODAY.
@@ -211,27 +223,148 @@ The Org file is unchanged.  Return the public plist."
   (orgwise-journal-append 'tag-add :hid id :tag tag)
   (orgwise--public id))
 
-(defun orgwise-review-queue (&optional today)
+;;;###autoload
+(defun orgwise-remove-tag (id tag)
+  "Remove TAG from the review tags of highlight ID.
+The Org file is unchanged.  Return the public plist."
+  (orgwise--ensure)
+  (unless (gethash id orgwise--highlights)
+    (user-error "Unknown highlight: %s" id))
+  (unless (and (stringp tag) (string-match-p "\\`[[:alnum:]_@#%]+\\'" tag))
+    (user-error "Not an Org tag: %s" tag))
+  (orgwise-journal-append 'tag-remove :hid id :tag tag)
+  (orgwise--public id))
+
+(defun orgwise-all-tags ()
+  "Return a sorted list of all unique Org and review tags across highlights."
+  (orgwise--ensure)
+  (let (tags)
+    (dolist (hl (orgwise-highlights :include-muted t :include-missing t))
+      (dolist (tag (plist-get hl :tags))
+        (push tag tags)))
+    (sort (delete-dups tags) #'string-lessp)))
+
+(defun orgwise-set-review-tags (id new-tags)
+  "Set the review tags of highlight ID to NEW-TAGS.
+Computes the diff against current review tags, appends `tag-add'
+and `tag-remove' Journal Events, and returns the list of appended
+event ids.  The Org file is never mutated."
+  (orgwise--ensure)
+  (unless (gethash id orgwise--highlights)
+    (user-error "Unknown highlight: %s" id))
+  (let* ((cleaned (delete-dups
+                   (cl-remove-if #'string-empty-p
+                                 (mapcar #'string-trim new-tags))))
+         (hl (orgwise--public id))
+         (current (plist-get hl :review-tags))
+         (to-add (cl-remove-if (lambda (tag) (member tag current)) cleaned))
+         (to-remove (cl-remove-if (lambda (tag) (member tag cleaned)) current))
+         (event-ids nil))
+    (dolist (tag cleaned)
+      (unless (string-match-p "\\`[[:alnum:]_@#%]+\\'" tag)
+        (user-error "Not an Org tag: %s" tag)))
+    (dolist (tag to-add)
+      (push (plist-get (orgwise-journal-append 'tag-add :hid id :tag tag) :id)
+            event-ids))
+    (dolist (tag to-remove)
+      (push (plist-get (orgwise-journal-append 'tag-remove :hid id :tag tag) :id)
+            event-ids))
+    (nreverse event-ids)))
+
+;;;###autoload
+(defun orgwise-edit-tags (id &optional prompt)
+  "Edit review tags for highlight ID with completion over all vault tags.
+Optional PROMPT overrides the minibuffer prompt.  Inherited Org
+file and heading tags are displayed as read-only and never mutated.
+Return the list of appended Journal Event ids."
+  (orgwise--ensure)
+  (let* ((hl (orgwise--public id))
+         (org-tags (delete-dups (append (plist-get hl :file-tags)
+                                        (plist-get hl :heading-tags))))
+         (review-tags (plist-get hl :review-tags))
+         (candidates (orgwise-all-tags))
+         (full-prompt
+          (or prompt
+              (if org-tags
+                  (format "Review tags (Org read-only: %s): "
+                          (string-join org-tags ", "))
+                "Review tags: ")))
+         (chosen (completing-read-multiple
+                  full-prompt candidates nil nil
+                  (string-join review-tags ","))))
+    (orgwise-set-review-tags id chosen)))
+
+(defun orgwise-review--matches-scope-p (hl scope)
+  "Return non-nil when highlight plist HL matches SCOPE plist."
+  (let ((sk (plist-get scope :source-key))
+        (src (plist-get scope :source))
+        (color (plist-get scope :color))
+        (tag (plist-get scope :tag)))
+    (and (or (null sk) (equal (plist-get hl :source-key) sk))
+         (or (null src)
+             (let ((case-fold-search t))
+               (or (and (plist-get hl :source-title)
+                        (string-match-p (regexp-quote src)
+                                        (plist-get hl :source-title)))
+                   (and (plist-get hl :source-url)
+                        (string-match-p (regexp-quote src)
+                                        (plist-get hl :source-url)))
+                   (and (plist-get hl :file)
+                        (string-match-p (regexp-quote src)
+                                        (plist-get hl :file))))))
+         (or (null color)
+             (equal (plist-get hl :color) (orgwise-resolve-color color)))
+         (or (null tag)
+             (member tag (plist-get hl :tags))))))
+
+(defun orgwise-review--format-scope (scope)
+  "Return a concise display string for SCOPE plist, or nil when unscoped."
+  (when scope
+    (let (parts)
+      (when-let ((src (or (plist-get scope :source)
+                          (plist-get scope :source-key))))
+        (push (format "source: %s" src) parts))
+      (when-let ((color (plist-get scope :color)))
+        (push (format "colour: %s" (orgwise-color-display-label color)) parts))
+      (when-let ((tag (plist-get scope :tag)))
+        (push (format "tag: %s" tag) parts))
+      (when-let ((ids (plist-get scope :ids)))
+        (push (format "selected: %d" (length ids)) parts))
+      (when parts
+        (format "[%s]" (string-join (nreverse parts) ", "))))))
+
+(defun orgwise-review-queue (&optional today scope)
   "Return the ids to review on TODAY, in session order.
 Due reviews come first, oldest due date first, then new cards.
 The lengths obey `orgwise-review-limit' and
 `orgwise-review-new-limit'.  Muted and missing highlights are
-omitted."
+omitted.  Optional SCOPE is a plist supporting `:source-key',
+`:source', `:color', `:tag', `:ids', and `:limit'."
   (orgwise--ensure)
   (let* ((today (or today (orgwise-today)))
-         (due (orgwise-due today))
-         (reviews (cl-remove-if (lambda (hl) (null (plist-get hl :last-review))) due))
-         (news (sort (cl-remove-if (lambda (hl) (plist-get hl :last-review)) due)
-                     (lambda (a b)
-                       (string-lessp (or (plist-get a :first-seen) "")
-                                     (or (plist-get b :first-seen) "")))))
-         (limit (max 0 orgwise-review-limit))
+         (limit (max 0 (or (plist-get scope :limit) orgwise-review-limit)))
          (new-limit (max 0 orgwise-review-new-limit))
-         (taken-reviews (seq-take reviews limit))
-         (room (max 0 (- limit (length taken-reviews))))
-         (taken-new (seq-take news (min room new-limit))))
-    (mapcar (lambda (hl) (plist-get hl :id))
-            (append taken-reviews taken-new))))
+         (explicit-ids (plist-get scope :ids)))
+    (if explicit-ids
+        (let ((ids (cl-remove-if-not #'orgwise--available-p explicit-ids)))
+          (if (plist-get scope :limit)
+              (seq-take ids limit)
+            ids))
+      (let* ((due (if scope
+                      (cl-remove-if-not
+                       (lambda (hl) (orgwise-review--matches-scope-p hl scope))
+                       (orgwise-due today))
+                    (orgwise-due today)))
+             (reviews (cl-remove-if (lambda (hl) (null (plist-get hl :last-review))) due))
+             (news (sort (cl-remove-if (lambda (hl) (plist-get hl :last-review)) due)
+                         (lambda (a b)
+                           (string-lessp (or (plist-get a :first-seen) "")
+                                         (or (plist-get b :first-seen) "")))))
+             (taken-reviews (seq-take reviews limit))
+             (room (max 0 (- limit (length taken-reviews))))
+             (taken-new (seq-take news (min room new-limit))))
+        (mapcar (lambda (hl) (plist-get hl :id))
+                (append taken-reviews taken-new))))))
 
 (defvar-local orgwise-review--queue nil
   "Ids still to show in this review session.")
@@ -242,18 +375,34 @@ omitted."
 (defvar-local orgwise-review--done 0
   "Number of highlights graded in this session.")
 
+(defvar-local orgwise-review--undo-stack nil
+  "Stack of undoable actions taken in this review session.")
+
+(defvar-local orgwise-review--expanded-context nil
+  "When non-nil, show live multi-paragraph context for the current highlight.")
+
+(defvar-local orgwise-review--scope nil
+  "Active scope plist for this review session, or nil when unscoped.")
+
 (defvar orgwise-review-mode-map
   (let ((map (make-sparse-keymap)))
     (set-keymap-parent map special-mode-map)
-    (define-key map (kbd "a") #'orgwise-review-again)
-    (define-key map (kbd "h") #'orgwise-review-hard)
     (define-key map (kbd "g") #'orgwise-review-good)
+    (define-key map (kbd "SPC") #'orgwise-review-good)
+    (define-key map (kbd "h") #'orgwise-review-hard)
     (define-key map (kbd "e") #'orgwise-review-easy)
+    (define-key map (kbd "d") #'orgwise-review-discard)
+    (define-key map (kbd "m") #'orgwise-review-discard)
     (define-key map (kbd "s") #'orgwise-review-skip)
+    (define-key map (kbd "u") #'orgwise-review-undo)
+    (define-key map (kbd "x") #'orgwise-review-toggle-context)
+    (define-key map (kbd "TAB") #'orgwise-review-toggle-context)
     (define-key map (kbd "o") #'orgwise-review-open)
     (define-key map (kbd "n") #'orgwise-review-edit-note)
-    (define-key map (kbd "d") #'orgwise-review-discard)
+    (define-key map (kbd "c") #'orgwise-review-recolor)
     (define-key map (kbd "t") #'orgwise-review-tag)
+    (define-key map (kbd "a") #'orgwise-act)
+    (define-key map (kbd ".") #'orgwise-act)
     (define-key map (kbd "q") #'quit-window)
     (define-key map (kbd "?") #'describe-mode)
     map)
@@ -290,15 +439,22 @@ loads later."
 ;; keys for vanilla Emacs.
 (orgwise--install-evil-keys
  'orgwise-review-mode orgwise-review-mode-map
- "a" #'orgwise-review-again
- "h" #'orgwise-review-hard
  "g" #'orgwise-review-good
+ " " #'orgwise-review-good
+ "h" #'orgwise-review-hard
  "e" #'orgwise-review-easy
+ "d" #'orgwise-review-discard
+ "m" #'orgwise-review-discard
  "s" #'orgwise-review-skip
+ "u" #'orgwise-review-undo
+ "x" #'orgwise-review-toggle-context
+ (kbd "TAB") #'orgwise-review-toggle-context
  "o" #'orgwise-review-open
  "n" #'orgwise-review-edit-note
- "d" #'orgwise-review-discard
+ "c" #'orgwise-review-recolor
  "t" #'orgwise-review-tag
+ "a" #'orgwise-act
+ "." #'orgwise-act
  "q" #'quit-window
  "?" #'describe-mode)
 
@@ -307,15 +463,17 @@ loads later."
 
 Keys:
 \\<orgwise-review-mode-map>
-\\[orgwise-review-again] again, \\[orgwise-review-hard] hard,
-\\[orgwise-review-good] good, \\[orgwise-review-easy] easy,
-\\[orgwise-review-skip] skip, \\[orgwise-review-open] open source,
-\\[orgwise-review-edit-note] edit note, \\[orgwise-review-discard] mute,
-\\[orgwise-review-tag] tag, \\[quit-window] quit.
+\\[orgwise-review-good] keep, \\[orgwise-review-hard] sooner,
+\\[orgwise-review-easy] less, \\[orgwise-review-discard] mute,
+\\[orgwise-review-skip] skip, \\[orgwise-review-undo] undo,
+\\[orgwise-review-toggle-context] toggle live context,
+\\[orgwise-review-edit-note] edit note, \\[orgwise-review-recolor] recolour,
+\\[orgwise-review-tag] edit review tags, \\[orgwise-act] synthesis actions,
+\\[orgwise-review-open] open source, \\[quit-window] quit.
 
 When Evil is loaded the buffer starts in normal state and those
-keys are bound there too, so `g' grades Good rather than running
-Evil's goto prefix."
+keys are bound there too, so `g' keeps the highlight rather than
+running Evil's goto prefix."
   :group 'orgwise
   (setq-local revert-buffer-function #'orgwise-review--refresh)
   (orgwise--enter-evil-normal-state))
@@ -332,17 +490,61 @@ Evil's goto prefix."
     (user-error "No highlight to review"))
   orgwise-review--id)
 
+(defun orgwise-live-context (hl &optional paragraphs)
+  "Read surrounding PARAGRAPHS live from HL's source Org file.
+HL may be a highlight plist or highlight id string.  PARAGRAPHS
+defaults to 2 paragraphs before and after the highlight's paragraph.
+Return nil if the source file is unavailable."
+  (orgwise--ensure)
+  (let* ((plist (if (stringp hl) (orgwise--public hl) hl))
+         (file (plist-get plist :file))
+         (pos (or (plist-get plist :position) 1))
+         (n (max 1 (or paragraphs 2))))
+    (when (and file (file-readable-p file))
+      (with-temp-buffer
+        (insert-file-contents file)
+        (goto-char (min (point-max) (max (point-min) pos)))
+        (let ((beg (save-excursion
+                     (backward-paragraph (1+ n))
+                     (skip-chars-forward " \t\n")
+                     (point)))
+              (end (save-excursion
+                     (forward-paragraph (1+ n))
+                     (skip-chars-backward " \t\n")
+                     (point))))
+          (when (< beg end)
+            (string-trim (buffer-substring-no-properties beg end))))))))
+
+(defun orgwise-review-toggle-context ()
+  "Toggle live multi-paragraph context for the highlight on screen."
+  (interactive)
+  (orgwise-review--current)
+  (setq orgwise-review--expanded-context (not orgwise-review--expanded-context))
+  (orgwise-review--show))
+
 (defun orgwise-review--insert (hl)
   "Insert the review view of public plist HL."
   (let* ((color (or (plist-get hl :color) "yellow"))
-         (left (length orgwise-review--queue)))
+         (color-label (orgwise-color-display-label color))
+         (left (length orgwise-review--queue))
+         (keep-iv (orgwise--format-interval
+                   (plist-get (orgwise-preview-interval hl 'good) :interval)))
+         (sooner-iv (orgwise--format-interval
+                     (plist-get (orgwise-preview-interval hl 'hard) :interval)))
+         (less-iv (orgwise--format-interval
+                   (plist-get (orgwise-preview-interval hl 'easy) :interval)))
+         (promoted (plist-get hl :promoted-to))
+         (scope-str (orgwise-review--format-scope orgwise-review--scope)))
     (insert (propertize "Orgwise review" 'face 'orgwise-title)
+            (if scope-str
+                (propertize (concat " " scope-str) 'face 'orgwise-meta)
+              "")
             (propertize
-             (format "   graded %d   %d left in this session   streak %d\n"
+             (format "   reviewed %d   %d left in this session   streak %d\n"
                      orgwise-review--done left (orgwise-review-streak))
              'face 'orgwise-meta))
     (insert "\n")
-    (insert (propertize (format " %s " (upcase color))
+    (insert (propertize (format " %s " color-label)
                         'face (orgwise-color-face color))
             "\n\n")
     (insert (propertize (or (plist-get hl :text) "")
@@ -352,9 +554,15 @@ Evil's goto prefix."
       (insert (propertize "Note  " 'face 'orgwise-meta)
               (propertize (plist-get hl :note) 'face 'orgwise-note)
               "\n\n"))
-    (when (plist-get hl :context)
-      (insert (propertize "Context\n" 'face 'orgwise-meta)
-              (plist-get hl :context) "\n\n"))
+    (let ((ctx (if orgwise-review--expanded-context
+                   (or (orgwise-live-context hl) (plist-get hl :context))
+                 (plist-get hl :context))))
+      (when ctx
+        (insert (propertize (if orgwise-review--expanded-context
+                                "Context (expanded)\n"
+                              "Context\n")
+                            'face 'orgwise-meta)
+                ctx "\n\n")))
     (insert (propertize "Source  " 'face 'orgwise-meta)
             (or (plist-get hl :source-title) "(no title)") "\n")
     (when (plist-get hl :source-url)
@@ -366,20 +574,34 @@ Evil's goto prefix."
     (when (plist-get hl :heading)
       (insert (propertize "Heading " 'face 'orgwise-meta)
               (string-join (plist-get hl :heading) " / ") "\n"))
-    (when (plist-get hl :tags)
-      (insert (propertize "Tags    " 'face 'orgwise-meta)
-              (string-join (plist-get hl :tags) ", ") "\n"))
+    (let ((org-tags (delete-dups (append (plist-get hl :file-tags)
+                                         (plist-get hl :heading-tags))))
+          (review-tags (plist-get hl :review-tags)))
+      (when org-tags
+        (insert (propertize "Org tags " 'face 'orgwise-meta)
+                (string-join org-tags ", ")
+                (propertize " (read-only)\n" 'face 'orgwise-meta)))
+      (when review-tags
+        (insert (propertize "Tags     " 'face 'orgwise-meta)
+                (string-join review-tags ", ") "\n")))
+    (when promoted
+      (insert (propertize "Promoted → " 'face 'orgwise-meta)
+              (string-join promoted ", ") "\n"))
     (insert (propertize "Due     " 'face 'orgwise-meta)
             (or (plist-get hl :due) "")
-            (propertize
-             (format "    EF %.2f    interval %s    reps %s\n"
-                     (or (plist-get hl :ease) 2.5)
-                     (or (plist-get hl :interval) 0)
-                     (or (plist-get hl :repetitions) 0))
-             'face 'orgwise-meta))
+            (if (and (plist-get hl :interval) (> (plist-get hl :interval) 0))
+                (propertize
+                 (format "    cadence %s\n"
+                         (orgwise--format-interval (plist-get hl :interval)))
+                 'face 'orgwise-meta)
+              "\n"))
     (insert "\n")
     (insert (propertize
-             "[a]gain  [h]ard  [g]ood  [e]asy  [s]kip  [o]pen  [n]ote  [d]iscard  [t]ag  [q]uit\n"
+             (format "[g/SPC] Keep (%s)  [h] Sooner (%s)  [e] Less (%s)  [d/m] Mute  [s] Skip  [u] Undo\n"
+                     keep-iv sooner-iv less-iv)
+             'face 'orgwise-meta)
+            (propertize
+             "[x/TAB] Context  [n] Note  [c] Colour  [t] Tags  [./a] Act  [o] Open  [q] Quit  [?] Help\n"
              'face 'orgwise-meta))))
 
 (defun orgwise-review--show ()
@@ -404,14 +626,48 @@ Evil's goto prefix."
 
 (defun orgwise-review--advance ()
   "Drop the card on screen and show the next one."
-  (setq orgwise-review--queue (cdr orgwise-review--queue))
+  (setq orgwise-review--queue (cdr orgwise-review--queue)
+        orgwise-review--expanded-context nil)
   (orgwise-review--show))
+
+(defun orgwise-review--push-undo (action hid event-ids &optional advanced done-delta)
+  "Push an undo entry for ACTION on highlight HID onto the session stack.
+EVENT-IDS is a list of journal event ids to reverse.  When ADVANCED is
+non-nil, undoing restores HID to the front of the queue.  DONE-DELTA
+is the amount to subtract from `orgwise-review--done'."
+  (push (list :action action
+              :hid hid
+              :event-ids event-ids
+              :advanced advanced
+              :done-delta (or done-delta 0))
+        orgwise-review--undo-stack))
+
+(defun orgwise-review-undo ()
+  "Undo the most recent action in this review session.
+Reverses journaled mutations via `orgwise-undo' and restores skipped
+or advanced highlights back onto the screen."
+  (interactive)
+  (unless orgwise-review--undo-stack
+    (user-error "Nothing to undo in this session"))
+  (let* ((entry (pop orgwise-review--undo-stack))
+         (eids (plist-get entry :event-ids))
+         (hid (plist-get entry :hid))
+         (delta (or (plist-get entry :done-delta) 0)))
+    (dolist (eid (reverse eids))
+      (orgwise-undo eid))
+    (when (and (plist-get entry :advanced) hid)
+      (push hid orgwise-review--queue))
+    (setq orgwise-review--done (max 0 (- orgwise-review--done delta)))
+    (orgwise-review--show)
+    (message "Orgwise: undone %s" (plist-get entry :action))))
 
 (defun orgwise-review--grade (grade)
   "Apply GRADE to the highlight on screen and advance."
-  (orgwise-grade (orgwise-review--current) grade)
-  (setq orgwise-review--done (1+ orgwise-review--done))
-  (orgwise-review--advance))
+  (let ((id (orgwise-review--current)))
+    (orgwise-grade id grade)
+    (orgwise-review--push-undo 'grade id (list orgwise--last-event-id) t 1)
+    (setq orgwise-review--done (1+ orgwise-review--done))
+    (orgwise-review--advance)))
 
 (defun orgwise-review-again ()
   "Grade the current highlight Again."
@@ -429,16 +685,31 @@ Evil's goto prefix."
   (orgwise-review--grade 'good))
 
 (defun orgwise-review-easy ()
-  "Grade the current highlight Easy."
+  "Grade the current highlight Less (maps to SM-2 `easy')."
   (interactive)
   (orgwise-review--grade 'easy))
+
+(defalias 'orgwise-review-keep #'orgwise-review-good)
+(defalias 'orgwise-review-sooner #'orgwise-review-hard)
+(defalias 'orgwise-review-less #'orgwise-review-easy)
+(defalias 'orgwise-review-mute #'orgwise-review-discard)
+
+(defun orgwise-review-recolor (&optional color)
+  "Recolour the highlight on screen to COLOR in its Org source file."
+  (interactive)
+  (let* ((id (orgwise-review--current))
+         (chosen (or color
+                     (completing-read "Colour: " orgwise-colors nil t))))
+    (orgwise-set-color id chosen)
+    (orgwise-review--show)))
 
 (defun orgwise-review-skip ()
   "Leave the current highlight ungraded and show the next one.
 Skipped cards are not repeated in this session."
   (interactive)
-  (orgwise-review--current)
-  (orgwise-review--advance))
+  (let ((id (orgwise-review--current)))
+    (orgwise-review--push-undo 'skip id nil t 0)
+    (orgwise-review--advance)))
 
 (defun orgwise-review-open ()
   "Visit the Org source of the highlight on screen."
@@ -464,25 +735,56 @@ Skipped cards are not repeated in this session."
 The Org text stays.  Use `orgwise-unmute' or the browse buffer to
 bring it back."
   (interactive)
-  (orgwise-mute (orgwise-review--current))
-  (orgwise-review--advance))
+  (let ((id (orgwise-review--current)))
+    (orgwise-mute id)
+    (orgwise-review--push-undo 'mute id (list orgwise--last-event-id) t 0)
+    (orgwise-review--advance)))
 
 (defun orgwise-review-tag ()
-  "Add a review tag to the highlight on screen."
+  "Edit review tags on the highlight on screen."
   (interactive)
-  (let ((tag (read-string "Tag: ")))
-    (orgwise-add-tag (orgwise-review--current) (string-trim tag))
+  (let* ((id (orgwise-review--current))
+         (eids (orgwise-edit-tags id)))
+    (when eids
+      (orgwise-review--push-undo 'tag id eids nil 0))
     (orgwise-review--show)))
 
+(defun orgwise-review--read-scope ()
+  "Prompt the user for a review scope plist."
+  (orgwise--ensure)
+  (let ((kind (completing-read "Scope review by: "
+                               '("source" "color" "tag") nil t)))
+    (pcase kind
+      ("source"
+       (let* ((sources (delete-dups
+                        (delq nil
+                              (mapcar (lambda (hl) (plist-get hl :source-title))
+                                      (orgwise-highlights)))))
+              (choice (completing-read "Source: " sources nil nil)))
+         (unless (string-empty-p choice)
+           (list :source choice))))
+      ("color"
+       (let ((choice (completing-read "Colour: " orgwise-colors nil t)))
+         (list :color choice)))
+      ("tag"
+       (let* ((tags (delete-dups
+                     (apply #'append
+                            (mapcar (lambda (hl) (plist-get hl :tags))
+                                    (orgwise-highlights)))))
+              (choice (completing-read "Tag: " tags nil t)))
+         (list :tag choice))))))
+
 ;;;###autoload
-(defun orgwise-review ()
+(defun orgwise-review (&optional scope)
   "Review due highlights, one at a time.
 The session length follows `orgwise-review-limit' and
-`orgwise-review-new-limit'.  Nothing is changed when the queue
-is empty."
-  (interactive)
+`orgwise-review-new-limit'.  Optional SCOPE is a plist filtering
+the session (`:source-key', `:source', `:color', `:tag', `:ids',
+`:limit').  With a prefix argument, prompt for a scope.  Nothing
+is changed when the queue is empty."
+  (interactive (list (when current-prefix-arg (orgwise-review--read-scope))))
   (orgwise--maybe-sync-before-open)
-  (let ((queue (orgwise-review-queue)))
+  (let ((queue (orgwise-review-queue nil scope)))
     (if (null queue)
         (message "Orgwise: nothing due")
       (let ((buf (get-buffer-create "*orgwise-review*")))
@@ -490,9 +792,18 @@ is empty."
           (orgwise-review-mode)
           (setq orgwise-review--queue queue
                 orgwise-review--done 0
-                orgwise-review--id nil)
+                orgwise-review--id nil
+                orgwise-review--undo-stack nil
+                orgwise-review--expanded-context nil
+                orgwise-review--scope scope)
           (orgwise-review--show))
         (pop-to-buffer buf)))))
+
+;;;###autoload
+(defun orgwise-review-scoped ()
+  "Prompt for a scope and start a scoped Orgwise review session."
+  (interactive)
+  (orgwise-review (orgwise-review--read-scope)))
 
 ;;;###autoload
 (defun orgwise-due-count (&optional date)
