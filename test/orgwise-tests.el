@@ -781,7 +781,7 @@
          (files '("orgwise.el" "orgwise-parse.el" "orgwise-index.el"
                   "orgwise-author.el" "orgwise-review.el" "orgwise-browse.el"
                   "orgwise-missing.el" "orgwise-actions.el"
-                  "orgwise-import.el")))
+                  "orgwise-sources.el" "orgwise-import.el")))
     (unwind-protect
         (progn
           (dolist (f files)
@@ -812,7 +812,9 @@
                       (dolist (mode '(orgwise-review-mode
                                       orgwise-browse-mode
                                       orgwise-stats-mode
-                                      orgwise-missing-mode))
+                                      orgwise-missing-mode
+                                      orgwise-sources-mode
+                                      orgwise-source-view-mode))
                         (with-temp-buffer
                           (funcall mode)))
                       (let ((review-entry
@@ -826,20 +828,31 @@
                                       :key #'cadr :test #'eq))
                             (missing-entry
                              (cl-find orgwise-missing-mode-map orgwise-test-evil-keys
+                                      :key #'cadr :test #'eq))
+                            (sources-entry
+                             (cl-find orgwise-sources-mode-map orgwise-test-evil-keys
+                                      :key #'cadr :test #'eq))
+                            (source-view-entry
+                             (cl-find orgwise-source-view-mode-map orgwise-test-evil-keys
                                       :key #'cadr :test #'eq)))
                         (unless (and (eq (alist-get 'orgwise-review-mode orgwise-test-evil-states) 'normal)
                                      (eq (alist-get 'orgwise-browse-mode orgwise-test-evil-states) 'normal)
                                      (eq (alist-get 'orgwise-stats-mode orgwise-test-evil-states) 'normal)
-                                     (eq (alist-get 'orgwise-missing-mode orgwise-test-evil-states) 'normal))
+                                     (eq (alist-get 'orgwise-missing-mode orgwise-test-evil-states) 'normal)
+                                     (eq (alist-get 'orgwise-sources-mode orgwise-test-evil-states) 'normal)
+                                     (eq (alist-get 'orgwise-source-view-mode orgwise-test-evil-states) 'normal))
                           (error "Missing evil-set-initial-state: %S" orgwise-test-evil-states))
-                        (unless (and review-entry browse-entry stats-entry missing-entry)
-                          (error "Missing evil-define-key* entries: review=%S browse=%S stats=%S missing=%S"
+                        (unless (and review-entry browse-entry stats-entry missing-entry
+                                     sources-entry source-view-entry)
+                          (error "Missing evil-define-key* entries: review=%S browse=%S stats=%S missing=%S sources=%S source-view=%S"
                                  (and review-entry t) (and browse-entry t) (and stats-entry t)
-                                 (and missing-entry t)))
+                                 (and missing-entry t) (and sources-entry t) (and source-view-entry t)))
                         (unless (and (memq 'orgwise-review-mode orgwise-test-evil-normal-modes)
                                      (memq 'orgwise-browse-mode orgwise-test-evil-normal-modes)
                                      (memq 'orgwise-stats-mode orgwise-test-evil-normal-modes)
-                                     (memq 'orgwise-missing-mode orgwise-test-evil-normal-modes))
+                                     (memq 'orgwise-missing-mode orgwise-test-evil-normal-modes)
+                                     (memq 'orgwise-sources-mode orgwise-test-evil-normal-modes)
+                                     (memq 'orgwise-source-view-mode orgwise-test-evil-normal-modes))
                           (error "Missing evil-normal-state calls: %S" orgwise-test-evil-normal-modes))))))
                  (output-buf (generate-new-buffer " *orgwise-elc-test*"))
                  (status nil))
@@ -1755,6 +1768,196 @@
           (should (member "denote:Denote Note"
                           (plist-get (orgwise-test-find "Backend test")
                                      :promoted-to))))))))
+
+(ert-deftest orgwise-sources-list-groups-by-source-key ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "readings.org"
+     (concat
+      "#+title: Shared Readings\n\n"
+      "* First Article\n"
+      ":PROPERTIES:\n"
+      ":URL: https://example.com/first\n"
+      ":AUTHOR: Alice\n"
+      ":SITE: Example\n"
+      ":END:\n"
+      "Paragraph one [[hl:yellow][First passage]]\n"
+      "Paragraph two [[hl:green][Second passage]][fn:: Key insight]\n\n"
+      "* Second Article\n"
+      ":PROPERTIES:\n"
+      ":URL: https://example.com/second\n"
+      ":AUTHOR: Bob\n"
+      ":END:\n"
+      "Only [[hl:blue][Other passage]]\n"))
+    (orgwise-index)
+    (let* ((sources (orgwise-sources-list "2026-12-05"))
+           (s1 (cl-find "https://example.com/first" sources
+                        :key (lambda (s) (plist-get s :source-key))
+                        :test #'equal))
+           (s2 (cl-find "https://example.com/second" sources
+                        :key (lambda (s) (plist-get s :source-key))
+                        :test #'equal)))
+      (should (= (length sources) 2))
+      (should s1)
+      (should s2)
+      (should (equal (plist-get s1 :title) "First Article"))
+      (should (equal (plist-get s1 :author) "Alice"))
+      (should (equal (plist-get s1 :site) "Example"))
+      (should (equal (plist-get s1 :source-url) "https://example.com/first"))
+      (should (= (plist-get s1 :count) 2))
+      (should (= (plist-get s1 :due) 2))
+      (should (eq (plist-get s1 :tuning) 'normal))
+      (should (equal (mapcar (lambda (h) (plist-get h :text))
+                             (plist-get s1 :highlights))
+                     '("First passage" "Second passage")))
+      (should (equal (plist-get s2 :title) "Second Article"))
+      (should (= (plist-get s2 :count) 1)))))
+
+(ert-deftest orgwise-sources-buffer-and-tuning-persistence ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "readings.org"
+     (concat
+      "* Alpha Book\n"
+      ":PROPERTIES:\n"
+      ":URL: https://example.com/alpha\n"
+      ":AUTHOR: Ada\n"
+      ":END:\n"
+      "[[hl:yellow][Alpha one]]\n"
+      "[[hl:green][Alpha two]]\n\n"
+      "* Beta Essay\n"
+      ":PROPERTIES:\n"
+      ":URL: https://example.com/beta\n"
+      ":SITE: Substack\n"
+      ":END:\n"
+      "[[hl:blue][Beta one]]\n"))
+    (orgwise-index)
+    (let ((buf (orgwise-sources)))
+      (unwind-protect
+          (with-current-buffer buf
+            (should (derived-mode-p 'orgwise-sources-mode))
+            (should (string-match-p "Alpha Book" (buffer-string)))
+            (should (string-match-p "Ada" (buffer-string)))
+            (should (string-match-p "Beta Essay" (buffer-string)))
+            (should (string-match-p "Substack" (buffer-string)))
+            ;; Tune Alpha Book to 'more and verify buffer & persistence.
+            (goto-char (point-min))
+            (search-forward "Alpha Book")
+            (beginning-of-line)
+            (orgwise-sources-tune 'more)
+            (should (eq (orgwise-tuning-level 'source "https://example.com/alpha") 'more))
+            (should (string-match-p "more" (buffer-string))))
+        (when (buffer-live-p buf) (kill-buffer buf))))
+    ;; Reset and reload from journal to confirm persistence.
+    (orgwise--reset-state)
+    (let ((s (cl-find "https://example.com/alpha" (orgwise-sources-list)
+                      :key (lambda (x) (plist-get x :source-key))
+                      :test #'equal)))
+      (should (eq (plist-get s :tuning) 'more)))))
+
+(ert-deftest orgwise-source-view-reading-order-and-at-point ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "book.org"
+     (concat
+      "#+title: Deep Work\n"
+      "#+author: Cal Newport\n"
+      "#+filetags: :focus:\n\n"
+      "* Chapter 1\n"
+      ":PROPERTIES:\n"
+      ":URL: https://example.com/deep-work\n"
+      ":SITE: Book\n"
+      ":END:\n"
+      "First [[hl:green][Deep work is valuable]][fn:: Core thesis]\n"
+      "Second [[hl:orange][Schedule every minute]]\n"))
+    (orgwise-index)
+    (let ((h1 (orgwise-test-find "Deep work is valuable")))
+      (orgwise-promote h1 "Deep Work Thesis"))
+    (let ((buf (orgwise-source-view "https://example.com/deep-work")))
+      (unwind-protect
+          (with-current-buffer buf
+            (should (derived-mode-p 'orgwise-source-view-mode))
+            (let ((content (buffer-string)))
+              (should (string-match-p "Deep Work" content))
+              (should (string-match-p "Cal Newport" content))
+              (should (string-match-p "https://example.com/deep-work" content))
+              (should (string-match-p "green (Idea)" content))
+              (should (string-match-p "Core thesis" content))
+              (should (string-match-p "plain:" content))
+              (should (string-match-p "focus" content))
+              ;; Reading order: first highlight precedes second highlight.
+              (should (< (string-match "Deep work is valuable" content)
+                         (string-match "Schedule every minute" content))))
+            ;; orgwise-highlight-at-point resolves highlight at point.
+            (goto-char (point-min))
+            (search-forward "Deep work is valuable")
+            (let ((at-pt (orgwise-highlight-at-point)))
+              (should at-pt)
+              (should (equal (plist-get at-pt :text) "Deep work is valuable")))
+            ;; Next highlight moves to the second highlight.
+            (orgwise-source-view-next)
+            (let ((at-pt2 (orgwise-highlight-at-point)))
+              (should at-pt2)
+              (should (equal (plist-get at-pt2 :text) "Schedule every minute")))
+            ;; Source tuning from reading view updates tuning.
+            (orgwise-source-view-tune 'less)
+            (should (eq (orgwise-tuning-level 'source "https://example.com/deep-work")
+                        'less))
+            (should (string-match-p "less" (buffer-string))))
+        (when (buffer-live-p buf) (kill-buffer buf))))))
+
+(ert-deftest orgwise-source-export-org-and-markdown ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "essay.org"
+     (concat
+      "* Craft of Code\n"
+      ":PROPERTIES:\n"
+      ":URL: https://example.com/craft\n"
+      ":AUTHOR: Grace\n"
+      ":SITE: Journal\n"
+      ":END:\n"
+      "[[hl:green][Simplicity scales]][fn:: Keep interfaces deep]\n"
+      "[[hl:yellow][Read before writing]]\n"))
+    (orgwise-index)
+    (let* ((key "https://example.com/craft")
+           (org-str (orgwise-format-source-summary key 'org))
+           (md-str (orgwise-format-source-summary key 'markdown)))
+      ;; Org summary contains title, metadata, highlights in order, and note.
+      (should (string-match-p "#\\+title: Craft of Code" org-str))
+      (should (string-match-p "Grace" org-str))
+      (should (string-match-p "https://example.com/craft" org-str))
+      (should (string-match-p "Simplicity scales" org-str))
+      (should (string-match-p "Keep interfaces deep" org-str))
+      (should (< (string-match "Simplicity scales" org-str)
+                 (string-match "Read before writing" org-str)))
+      ;; Markdown summary contains heading, metadata, highlights in order, and note.
+      (should (string-match-p "^# Craft of Code" md-str))
+      (should (string-match-p "Grace" md-str))
+      (should (string-match-p "https://example.com/craft" md-str))
+      (should (string-match-p "> Simplicity scales" md-str))
+      (should (string-match-p "Keep interfaces deep" md-str))
+      (should (< (string-match "Simplicity scales" md-str)
+                 (string-match "Read before writing" md-str)))
+      ;; File export writes exact formatted summary.
+      (let ((org-out (expand-file-name "summary.org" orgwise-directory))
+            (md-out (expand-file-name "summary.md" orgwise-directory)))
+        (orgwise-export-source key 'org org-out)
+        (orgwise-export-source key 'markdown md-out)
+        (should (equal (with-temp-buffer
+                         (insert-file-contents org-out)
+                         (buffer-string))
+                       org-str))
+        (should (equal (with-temp-buffer
+                         (insert-file-contents md-out)
+                         (buffer-string))
+                       md-str)))
+      ;; Buffer export returns a live buffer with the summary.
+      (let ((buf (orgwise-export-source key 'markdown)))
+        (unwind-protect
+            (with-current-buffer buf
+              (should (equal (buffer-string) md-str)))
+          (when (buffer-live-p buf) (kill-buffer buf)))))))
 
 (provide 'orgwise-tests)
 ;;; orgwise-tests.el ends here
