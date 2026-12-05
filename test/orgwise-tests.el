@@ -775,5 +775,76 @@
         (let ((raw (with-temp-buffer (insert-file-contents jfile) (buffer-string))))
           (should-not (string-match-p (regexp-quote (car orgwise-directories)) raw)))))))
 
+(ert-deftest orgwise-evil-byte-compiled-modes ()
+  (let* ((tmp (make-temp-file "orgwise-elc-test" t))
+         (emacs (expand-file-name invocation-name invocation-directory))
+         (files '("orgwise.el" "orgwise-parse.el" "orgwise-index.el"
+                  "orgwise-review.el" "orgwise-browse.el" "orgwise-import.el")))
+    (unwind-protect
+        (progn
+          (dolist (f files)
+            (copy-file (expand-file-name f orgwise-test-root)
+                       (expand-file-name f tmp)))
+          (let ((compile-status
+                 (apply #'call-process emacs nil nil nil
+                        "-Q" "--batch" "-L" tmp
+                        "--eval" "(setq byte-compile-error-on-warn t)"
+                        "-f" "batch-byte-compile"
+                        (mapcar (lambda (f) (expand-file-name f tmp)) files))))
+            (should (= compile-status 0)))
+          (let* ((script
+                  (prin1-to-string
+                   '(progn
+                      (defvar orgwise-test-evil-states nil)
+                      (defvar orgwise-test-evil-keys nil)
+                      (defvar orgwise-test-evil-normal-modes nil)
+                      (defmacro evil-define-key (&rest _args)
+                        (error "evil-define-key macro must not be called"))
+                      (defun evil-set-initial-state (mode state)
+                        (push (cons mode state) orgwise-test-evil-states))
+                      (defun evil-define-key* (state keymap &rest bindings)
+                        (push (list state keymap bindings) orgwise-test-evil-keys))
+                      (defun evil-normal-state (&optional _arg)
+                        (push major-mode orgwise-test-evil-normal-modes))
+                      (require 'orgwise)
+                      (dolist (mode '(orgwise-review-mode
+                                      orgwise-browse-mode
+                                      orgwise-stats-mode))
+                        (with-temp-buffer
+                          (funcall mode)))
+                      (let ((review-entry
+                             (cl-find orgwise-review-mode-map orgwise-test-evil-keys
+                                      :key #'cadr :test #'eq))
+                            (browse-entry
+                             (cl-find orgwise-browse-mode-map orgwise-test-evil-keys
+                                      :key #'cadr :test #'eq))
+                            (stats-entry
+                             (cl-find orgwise-stats-mode-map orgwise-test-evil-keys
+                                      :key #'cadr :test #'eq)))
+                        (unless (and (eq (alist-get 'orgwise-review-mode orgwise-test-evil-states) 'normal)
+                                     (eq (alist-get 'orgwise-browse-mode orgwise-test-evil-states) 'normal)
+                                     (eq (alist-get 'orgwise-stats-mode orgwise-test-evil-states) 'normal))
+                          (error "Missing evil-set-initial-state: %S" orgwise-test-evil-states))
+                        (unless (and review-entry browse-entry stats-entry)
+                          (error "Missing evil-define-key* entries: review=%S browse=%S stats=%S"
+                                 (and review-entry t) (and browse-entry t) (and stats-entry t)))
+                        (unless (and (memq 'orgwise-review-mode orgwise-test-evil-normal-modes)
+                                     (memq 'orgwise-browse-mode orgwise-test-evil-normal-modes)
+                                     (memq 'orgwise-stats-mode orgwise-test-evil-normal-modes))
+                          (error "Missing evil-normal-state calls: %S" orgwise-test-evil-normal-modes))))))
+                 (output-buf (generate-new-buffer " *orgwise-elc-test*"))
+                 (status nil))
+            (unwind-protect
+                (progn
+                  (setq status (call-process emacs nil output-buf nil
+                                             "-Q" "--batch" "-L" tmp
+                                             "--eval" script))
+                  (unless (= status 0)
+                    (ert-fail (format "Byte-compiled Evil subprocess failed (%d):\n%s"
+                                      status
+                                      (with-current-buffer output-buf (buffer-string))))))
+              (kill-buffer output-buf))))
+      (delete-directory tmp t))))
+
 (provide 'orgwise-tests)
 ;;; orgwise-tests.el ends here
