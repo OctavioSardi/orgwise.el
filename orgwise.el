@@ -125,6 +125,45 @@ it is not."
   :type '(alist :key-type string :value-type string)
   :group 'orgwise)
 
+(defcustom orgwise-color-roles
+  '(("yellow" . (:label "Passage" :multiplier 1.0))
+    ("orange" . (:label "Action" :multiplier 1.0))
+    ("green"  . (:label "Idea" :multiplier 1.0))
+    ("aqua"   . (:label "Context" :multiplier 1.0))
+    ("blue"   . (:label "Reference" :multiplier 1.0))
+    ("purple" . (:label "Question" :multiplier 1.0))
+    ("red"    . (:label "Legacy" :multiplier 1.0)))
+  "Alist mapping canonical highlight colours to semantic Colour Roles.
+Each entry maps a canonical colour string to either a plist
+`(:label STRING :multiplier NUMBER)' or a plain label STRING,
+whose default multiplier is 1.0."
+  :type '(alist :key-type string
+                :value-type (choice (plist :key-type symbol :value-type sexp)
+                                    string))
+  :group 'orgwise)
+
+(defcustom orgwise-tuning-multipliers
+  '((more   . 0.5)
+    (normal . 1.0)
+    (less   . 2.0)
+    (never  . nil))
+  "Alist mapping Frequency Tuning levels to interval multipliers.
+A nil multiplier (such as `never') excludes matching highlights
+from review queues."
+  :type '(alist :key-type symbol
+                :value-type (choice (const :tag "Exclude" nil) number))
+  :group 'orgwise)
+
+(defcustom orgwise-tuning-clamp '(0.25 . 4.0)
+  "Cons cell `(MIN . MAX)' clamping combined Frequency Tuning multipliers."
+  :type '(cons number number)
+  :group 'orgwise)
+
+(defcustom orgwise-max-interval 365
+  "Maximum resurfacing interval in days, or nil for uncapped."
+  :type '(choice (const :tag "Uncapped" nil) integer)
+  :group 'orgwise)
+
 (defcustom orgwise-review-limit 20
   "Maximum number of cards offered by one `orgwise-review' session."
   :type 'integer

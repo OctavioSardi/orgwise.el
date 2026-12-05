@@ -25,6 +25,7 @@
 (require 'subr-x)
 
 (defvar orgwise-color-aliases)
+(defvar orgwise-color-roles)
 (defvar orgwise-context-chars)
 (defvar orgwise-skip-archived)
 
@@ -47,21 +48,34 @@ The same shape as `org-reader--link-re'.")
 Group 1 is the note text.  Matches org-reader's note regexp.
 Horizontal whitespace before the footnote is accepted as well.")
 
+(defun orgwise--color-role-match (name)
+  "Return the canonical colour whose Colour Role label matches NAME, or nil."
+  (when (and name (boundp 'orgwise-color-roles) orgwise-color-roles)
+    (car (cl-find-if
+          (lambda (cell)
+            (let* ((val (cdr cell))
+                   (label (if (stringp val) val (plist-get val :label))))
+              (and (stringp label)
+                   (string= name (downcase (string-trim label))))))
+          orgwise-color-roles))))
+
 (defun orgwise-resolve-color (name)
   "Return the canonical colour for NAME.
-NAME may be a colour, an alias from `orgwise-color-aliases', or a
-label from `org-clipper-color-labels' when that variable is bound.
-Unknown non-empty names are returned downcased, so a custom label
-is not destroyed.  Nil and empty names become
-`orgwise-default-color'."
+NAME may be a colour, an alias from `orgwise-color-aliases', a
+label from `orgwise-color-roles', or a label from
+`org-clipper-color-labels' when that variable is bound.  Unknown
+non-empty names are returned downcased, so a custom label is not
+destroyed.  Nil and empty names become `orgwise-default-color'."
   (let* ((n (and (stringp name) (downcase (string-trim name))))
-         (clipper (orgwise--clipper-label n)))
+         (clipper (orgwise--clipper-label n))
+         (role-color (orgwise--color-role-match n)))
     (cond
      ((or (null n) (string-empty-p n)) orgwise-default-color)
      ((member n orgwise-colors) n)
      (clipper clipper)
      ((and (boundp 'orgwise-color-aliases)
            (cdr (assoc n orgwise-color-aliases))))
+     (role-color role-color)
      (t n))))
 
 (defun orgwise--clipper-label (name)
@@ -83,6 +97,42 @@ depend on that package."
   "Return the face used to display COLOR."
   (let ((name (intern (format "orgwise-hl-%s" (or color orgwise-default-color)))))
     (if (facep name) name 'orgwise-hl-yellow)))
+
+(defun orgwise-color-role (color)
+  "Return the normalized Colour Role plist for COLOR.
+The returned plist has keys :color, :label and :multiplier."
+  (let* ((canon (orgwise-resolve-color color))
+         (entry (and (boundp 'orgwise-color-roles)
+                     (cdr (assoc canon orgwise-color-roles))))
+         (label (cond
+                 ((and (stringp entry) (not (string-empty-p entry))) entry)
+                 ((and (listp entry) (stringp (plist-get entry :label))
+                       (not (string-empty-p (plist-get entry :label))))
+                  (plist-get entry :label))
+                 (t (capitalize canon))))
+         (mult (if (and (listp entry) (numberp (plist-get entry :multiplier)))
+                   (float (plist-get entry :multiplier))
+                 1.0)))
+    (list :color canon :label label :multiplier mult)))
+
+(defun orgwise-color-role-label (color)
+  "Return the semantic Colour Role label for COLOR."
+  (plist-get (orgwise-color-role color) :label))
+
+(defun orgwise-color-role-multiplier (color)
+  "Return the default Frequency Tuning multiplier for COLOR."
+  (plist-get (orgwise-color-role color) :multiplier))
+
+(defun orgwise-color-display-label (color)
+  "Return a display string combining canonical COLOR and its Colour Role."
+  (let* ((role (orgwise-color-role color))
+         (canon (plist-get role :color))
+         (label (plist-get role :label)))
+    (if (or (null label)
+            (string-empty-p label)
+            (string= (downcase label) canon))
+        canon
+      (format "%s (%s)" canon label))))
 
 (defun orgwise-normalize-text (text)
   "Return TEXT folded for identity and fuzzy comparison.

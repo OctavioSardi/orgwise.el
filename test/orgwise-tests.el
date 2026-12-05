@@ -846,5 +846,140 @@
               (kill-buffer output-buf))))
       (delete-directory tmp t))))
 
+(ert-deftest orgwise-color-roles-customization-and-stats ()
+  (orgwise-with-temp-home
+    (should (equal (orgwise-color-role-label "yellow") "Passage"))
+    (should (equal (orgwise-color-role-label "green") "Idea"))
+    (should (= (orgwise-color-role-multiplier "green") 1.0))
+    (should (equal (orgwise-color-display-label "green") "green (Idea)"))
+    (let ((orgwise-color-roles
+           '(("green" . (:label "Insight" :multiplier 0.5))
+             ("blue" . "Citation"))))
+      (should (equal (orgwise-color-role-label "green") "Insight"))
+      (should (= (orgwise-color-role-multiplier "green") 0.5))
+      (should (equal (orgwise-color-role-label "blue") "Citation"))
+      (should (= (orgwise-color-role-multiplier "blue") 1.0))
+      (should (equal (orgwise-resolve-color "Insight") "green"))
+      (orgwise-test-write "roles.org"
+                          "#+title: Roles\n\n[[hl:green][A key insight.]]\n")
+      (orgwise-index)
+      (should (= (length (orgwise-highlights :color "Insight")) 1))
+      (save-window-excursion
+        (orgwise-stats)
+        (with-current-buffer "*orgwise-stats*"
+          (should (string-match-p "green (Insight)" (buffer-string))))))))
+
+(ert-deftest orgwise-frequency-tuning-precedence-exclusion-and-replay ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "tuned.org"
+     (concat "#+title: Tuned Book\n"
+             "#+filetags: :deep:focus:\n"
+             ":PROPERTIES:\n:URL: https://example.com/tuned\n:END:\n\n"
+             "[[hl:green][First tuned passage.]]\n"
+             "[[hl:blue][Second tuned passage.]]\n"))
+    (orgwise-index)
+    (let* ((hl-green (orgwise-test-find "First tuned passage."))
+           (hl-blue (orgwise-test-find "Second tuned passage."))
+           (skey (plist-get hl-green :source-key)))
+      ;; Default neutral multiplier is 1.0 and not excluded.
+      (should (= (orgwise-effective-multiplier hl-green) 1.0))
+      (should-not (orgwise-tuning-excluded-p hl-green))
+      (should (= (length (orgwise-due "2099-01-01")) 2))
+
+      ;; Multiplicative combination across source, tag, and color.
+      (orgwise-tune 'source skey 'more)      ; 0.5
+      (orgwise-tune 'tag "deep" 'less)       ; 2.0
+      (orgwise-tune 'color "green" 'more)    ; 0.5
+      (should (eq (orgwise-tuning-level 'source skey) 'more))
+      (should (eq (orgwise-tuning-level 'tag "deep") 'less))
+      (should (eq (orgwise-tuning-level 'color "Idea") 'more))
+      ;; 0.5 * 2.0 * 0.5 = 0.5 for green; 0.5 * 2.0 = 1.0 for blue.
+      (should (= (orgwise-effective-multiplier hl-green) 0.5))
+      (should (= (orgwise-effective-multiplier hl-blue) 1.0))
+
+      ;; Clamping to orgwise-tuning-clamp (0.25 . 4.0).
+      (orgwise-tune 'tag "focus" 'more)      ; 0.5 -> 0.5 * 2.0 * 0.5 * 0.5 = 0.25
+      (let ((orgwise-color-roles '(("green" . (:label "Idea" :multiplier 0.5)))))
+        ;; 0.25 * 0.5 = 0.125, clamped to 0.25.
+        (should (= (orgwise-effective-multiplier hl-green) 0.25)))
+
+      ;; `never' on any matching scope overrides numeric multipliers and excludes from due.
+      (let ((never-ev (orgwise-tune 'color "green" 'never)))
+        (should (orgwise-tuning-excluded-p hl-green))
+        (should (null (orgwise-effective-multiplier hl-green)))
+        (should-not (orgwise-tuning-excluded-p hl-blue))
+        (should (= (length (orgwise-due "2099-01-01")) 1))
+        (should (equal (plist-get (car (orgwise-due "2099-01-01")) :id)
+                       (plist-get hl-blue :id)))
+
+        ;; Journal replay preserves tuning across cache rebuild.
+        (delete-file (orgwise-cache-file))
+        (orgwise--reset-state)
+        (orgwise-index)
+        (should (eq (orgwise-tuning-level 'color "green") 'never))
+        (should (orgwise-tuning-excluded-p (orgwise-test-find "First tuned passage.")))
+
+        ;; Compensating undo restores previous tuning.
+        (orgwise-undo (plist-get never-ev :id))
+        (should (eq (orgwise-tuning-level 'color "green") 'more))
+        (should-not (orgwise-tuning-excluded-p (orgwise-test-find "First tuned passage.")))
+        (should (= (length (orgwise-due "2099-01-01")) 2))))))
+
+(ert-deftest orgwise-tuning-scales-intervals-caps-max-and-previews ()
+  (orgwise-with-temp-home
+    (orgwise-test-write "cap.org" "#+title: Cap\n\n[[hl:green][Long-lived idea.]]\n")
+    (orgwise-index)
+    (let* ((hl (orgwise-test-find "Long-lived idea."))
+           (id (plist-get hl :id)))
+      ;; Tune green to `less' (2.0x): 2nd good review normally 6d -> 12d.
+      (orgwise-tune 'color "green" 'less)
+      ;; 1st good: 1d * 2.0 = 2d.
+      (let ((preview1 (orgwise-preview-interval hl 'good "2026-04-01")))
+        (should (= (plist-get preview1 :interval) 2))
+        (should (equal (plist-get preview1 :due) "2026-04-03"))
+        (should (= (plist-get preview1 :multiplier) 2.0))
+        (should-not (plist-get preview1 :excluded)))
+      (let ((after1 (orgwise-grade id 'good "2026-04-01")))
+        (should (= (plist-get after1 :interval) 2))
+        (should (equal (plist-get after1 :due) "2026-04-03")))
+      ;; 2nd good: base 6d * 2.0 = 12d.
+      (let ((after2 (orgwise-grade id 'good "2026-04-03")))
+        (should (= (plist-get after2 :interval) 12))
+        (should (equal (plist-get after2 :due) "2026-04-15")))
+
+      ;; orgwise-max-interval caps large intervals.
+      (let ((card '(:ease 2.5 :interval 200 :repetitions 5 :lapses 0)))
+        (let ((orgwise-max-interval 365))
+          (should (= (plist-get (orgwise-sm2-apply card 'good "2026-04-01" 1.0) :interval)
+                     365)))
+        ;; nil means uncapped: 200 * 2.5 = 500.
+        (let ((orgwise-max-interval nil))
+          (should (= (plist-get (orgwise-sm2-apply card 'good "2026-04-01" 1.0) :interval)
+                     500)))))))
+
+(ert-deftest orgwise-public-plist-and-json-include-color-role-and-tuning ()
+  (orgwise-with-temp-home
+    (orgwise-test-write "export.org" "#+title: Export\n\n[[hl:purple][Why does this work?]]\n")
+    (orgwise-index)
+    (orgwise-tune 'color "purple" 'more)
+    (let* ((hl (orgwise-test-find "Why does this work?"))
+           (tuning (plist-get hl :tuning))
+           (json-file (expand-file-name "out.json" orgwise-directory)))
+      (should (equal (plist-get hl :color) "purple"))
+      (should (equal (plist-get hl :color-role) "Question"))
+      (should (equal (plist-get tuning :excluded) nil))
+      (should (= (plist-get tuning :multiplier) 0.5))
+      (orgwise-export-json json-file)
+      (let* ((parsed (with-temp-buffer
+                       (insert-file-contents json-file)
+                       (json-parse-buffer :object-type 'alist :array-type 'list)))
+             (item (car (alist-get 'highlights parsed)))
+             (json-tuning (alist-get 'tuning item)))
+        (should (equal (alist-get 'color item) "purple"))
+        (should (equal (alist-get 'color_role item) "Question"))
+        (should (eq (alist-get 'excluded json-tuning) :false))
+        (should (= (alist-get 'multiplier json-tuning) 0.5))))))
+
 (provide 'orgwise-tests)
 ;;; orgwise-tests.el ends here
