@@ -1415,6 +1415,9 @@ Ordering is deterministic by (timestamp, host, seq)."
       (puthash host next orgwise--host-seqs)
       next)))
 
+(defvar orgwise--last-event-id nil
+  "Id of the most recently appended Journal Event.")
+
 (defun orgwise-journal-append (type &rest payload)
   "Append an immutable Journal Event of TYPE with PAYLOAD to this host's log.
 Updates projected state and saves the local cache.  Return the event plist."
@@ -1434,6 +1437,7 @@ Updates projected state and saves the local cache.  Return the event plist."
          (coding-system-for-write 'utf-8-unix))
     (make-directory dir t)
     (write-region (concat (prin1-to-string event) "\n") nil file t 'silent)
+    (setq orgwise--last-event-id (plist-get event :id))
     (if (eq type 'undo)
         (orgwise--replay-journal)
       (orgwise--apply-event event))
