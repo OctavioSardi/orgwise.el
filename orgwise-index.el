@@ -45,11 +45,31 @@
 (defvar orgwise--hotd nil
   "Plist (:date DATE :id ID) for the sticky highlight of the day.")
 
+(defvar orgwise--tuning (make-hash-table :test #'equal)
+  "Hash table of (SCOPE . TARGET) to frequency tuning level.")
+
+(defvar orgwise--promotions (make-hash-table :test #'equal)
+  "Hash table of highlight id to list of promoted note references.")
+
+(defvar orgwise--pruned (make-hash-table :test #'equal)
+  "Hash table of pruned highlight ids to t.")
+
+(defvar orgwise--relinks (make-hash-table :test #'equal)
+  "Hash table of relinked old highlight id to new highlight id.")
+
+(defvar orgwise--host-seqs (make-hash-table :test #'equal)
+  "Hash table of host id to highest sequence number seen.")
+
 (defvar orgwise--loaded nil
   "Non-nil once the store has been read or found missing.")
 
+(declare-function orgwise-sm2-apply "orgwise-review" (card grade today))
+
 (defconst orgwise--store-version 1
-  "Version of the on-disk store written by this package.")
+  "Version of the legacy v1 on-disk store.")
+
+(defconst orgwise--cache-version 2
+  "Version of the local rebuildable cache written by this package.")
 
 (defun orgwise-store-directory ()
   "Return the absolute directory that holds the Orgwise store."
@@ -64,13 +84,58 @@
              (expand-file-name ".orgwise" org-directory)
            (expand-file-name "orgwise" user-emacs-directory))))))
 
+(defvar orgwise-host-id nil
+  "Optional host identifier override for journal filenames and events.
+When nil, defaults to a sanitized result of function `system-name'.")
+
+(defvar orgwise-now-function nil
+  "Optional zero-argument function returning the current time.
+Used by tests for deterministic timestamps and dates.  When nil,
+`current-time' is used.")
+
+(defun orgwise--host-id ()
+  "Return the sanitized host identifier for this machine."
+  (let* ((raw (or (and (stringp orgwise-host-id)
+                       (not (string-empty-p orgwise-host-id))
+                       orgwise-host-id)
+                  (and (fboundp 'system-name) (system-name))
+                  "local"))
+         (clean (replace-regexp-in-string "[^A-Za-z0-9._-]+" "-" raw)))
+    (if (string-empty-p clean) "local" clean)))
+
+(defun orgwise--now ()
+  "Return the current time, honoring `orgwise-now-function'."
+  (if (functionp orgwise-now-function)
+      (funcall orgwise-now-function)
+    (current-time)))
+
+(defun orgwise--timestamp ()
+  "Return the current UTC timestamp as ISO-8601 with milliseconds."
+  (format-time-string "%Y-%m-%dT%H:%M:%S.%3NZ" (orgwise--now) t))
+
 (defun orgwise-store-file ()
-  "Return the absolute path of the store file."
+  "Return the absolute path of the legacy v1 store file."
   (expand-file-name "store.eld" (orgwise-store-directory)))
+
+(defun orgwise-events-directory ()
+  "Return the absolute directory that holds per-host journal files."
+  (expand-file-name "events" (orgwise-store-directory)))
+
+(defun orgwise-host-journal-file (&optional host)
+  "Return the absolute path of the journal file for HOST.
+HOST defaults to the current machine's sanitized host identifier."
+  (expand-file-name (format "%s.eld" (or host (orgwise--host-id)))
+                    (orgwise-events-directory)))
+
+(defun orgwise-cache-file (&optional host)
+  "Return the absolute path of the local rebuildable cache for HOST.
+HOST defaults to the current machine's sanitized host identifier."
+  (expand-file-name (format "cache-%s.eld" (or host (orgwise--host-id)))
+                    (orgwise-store-directory)))
 
 (defun orgwise-today ()
   "Return today's date as YYYY-MM-DD in the local timezone."
-  (format-time-string "%Y-%m-%d"))
+  (format-time-string "%Y-%m-%d" (orgwise--now)))
 
 (defun orgwise-date-add (date days)
   "Return DATE shifted by DAYS calendar days.
@@ -86,14 +151,23 @@ Noon is used so a daylight-saving shift cannot change the date."
       (format-time-string "%Y-%m-%d"
                           (encode-time 0 0 12 (+ d days) m y)))))
 
+(defun orgwise--reset-projected-state ()
+  "Drop projected curation state derived from the event journal."
+  (setq orgwise--reviews (make-hash-table :test #'equal)
+        orgwise--reviewed-days nil
+        orgwise--hotd nil
+        orgwise--tuning (make-hash-table :test #'equal)
+        orgwise--promotions (make-hash-table :test #'equal)
+        orgwise--pruned (make-hash-table :test #'equal)
+        orgwise--relinks (make-hash-table :test #'equal)))
+
 (defun orgwise--reset-state ()
   "Drop the in-memory store.  Used by tests and after a bad read."
   (setq orgwise--highlights (make-hash-table :test #'equal)
-        orgwise--reviews (make-hash-table :test #'equal)
         orgwise--files (make-hash-table :test #'equal)
-        orgwise--reviewed-days nil
-        orgwise--hotd nil
-        orgwise--loaded nil))
+        orgwise--host-seqs (make-hash-table :test #'equal)
+        orgwise--loaded nil)
+  (orgwise--reset-projected-state))
 
 (defun orgwise--ensure ()
   "Load the store if this process has not loaded it yet."
@@ -142,12 +216,41 @@ positive, distinguishes an identical highlight later in the file."
                           "")))
    0 16))
 
+(defun orgwise--relative-file-key (file)
+  "Return a portable source key for FILE relative to scanned directories.
+Falls back to the filename only when FILE is outside all scanned
+directories."
+  (when (and (stringp file) (not (string-empty-p file)))
+    (let ((true-file (file-truename file))
+          rel)
+      (dolist (dir (orgwise--scan-directories))
+        (when (and (not rel) (file-directory-p dir))
+          (let ((true-dir (file-name-as-directory (file-truename dir))))
+            (when (string-prefix-p true-dir true-file)
+              (setq rel (file-relative-name true-file true-dir))))))
+      (if rel
+          (concat "rel:" rel)
+        (concat "file:" (file-name-nondirectory file))))))
+
+(defun orgwise-source-key (hl &optional file)
+  "Return the portable source key for highlight plist HL in FILE.
+Resolved in order: canonical URL or scheme key, enclosing Org
+:ID: property, path relative to the matching scanned directory
+root, or filename when outside scanned directories."
+  (let ((url (plist-get hl :source-url))
+        (oid (plist-get hl :source-id))
+        (f (or file (plist-get hl :file))))
+    (cond
+     ((and (stringp url) (not (string-empty-p (string-trim url))))
+      (string-trim url))
+     ((and (stringp oid) (not (string-empty-p (string-trim oid))))
+      (concat "org-id:" (string-trim oid)))
+     (f (orgwise--relative-file-key f))
+     (t (or (plist-get hl :source-title) "")))))
+
 (defun orgwise--identity-source (hl file)
-  "Return the source string that identifies HL in FILE."
-  (or (plist-get hl :source-url)
-      (plist-get hl :source-title)
-      file
-      ""))
+  "Return the portable source string that identifies HL in FILE."
+  (orgwise-source-key hl file))
 
 (defun orgwise--scan-directories ()
   "Return the absolute directories to scan, each with a trailing slash."
@@ -218,6 +321,9 @@ FIRST-SEEN is the YYYY-MM-DD date the highlight was first indexed."
         :note (plist-get hl :note)
         :source-title (plist-get hl :source-title)
         :source-url (plist-get hl :source-url)
+        :source-id (plist-get hl :source-id)
+        :source-key (or (plist-get hl :source-key)
+                        (orgwise-source-key hl file))
         :author (plist-get hl :author)
         :site (plist-get hl :site)
         :file file
@@ -440,10 +546,13 @@ Return a plist (:new :updated :missing :unchanged)."
                 (let ((coding-system-for-write 'utf-8-unix))
                   (write-region (point-min) (point-max) file nil 'silent))
                 (setq hash (secure-hash 'sha256 (current-buffer)))))
-            (puthash file (list :file file
-                                :hash hash
-                                :injected (and orgwise-inject-ids t))
-                     orgwise--files)
+            (let ((attrs (file-attributes file)))
+              (puthash file (list :file file
+                                  :hash hash
+                                  :mtime (and attrs (float-time (file-attribute-modification-time attrs)))
+                                  :size (and attrs (file-attribute-size attrs))
+                                  :injected (and orgwise-inject-ids t))
+                       orgwise--files))
             stats))))))
 
 (defun orgwise--drop-absent-files (present)
@@ -522,6 +631,8 @@ and :missing."
               :note (plist-get hl :note)
               :source-title (plist-get hl :source-title)
               :source-url (plist-get hl :source-url)
+              :source-key (or (plist-get hl :source-key)
+                              (orgwise-source-key hl (plist-get hl :file)))
               :author (plist-get hl :author)
               :site (plist-get hl :site)
               :file (plist-get hl :file)
@@ -799,16 +910,32 @@ updated public plist.  The highlight id does not change."
       (orgwise--save)
       (orgwise--public id))))
 
+(defun orgwise--journal-fingerprint ()
+  "Return a deterministic fingerprint of all files in `events/'."
+  (mapcar (lambda (file)
+            (let ((attrs (file-attributes file)))
+              (list (file-name-nondirectory file)
+                    (and attrs (file-attribute-size attrs))
+                    (and attrs (float-time (file-attribute-modification-time attrs))))))
+          (orgwise--journal-files)))
+
+(defun orgwise--hash-to-alist (table)
+  "Return hash TABLE as an alist."
+  (let (out)
+    (maphash (lambda (k v) (push (cons k v) out)) table)
+    out))
+
 (defun orgwise--state-alist ()
-  "Return the in-memory store as a readable alist-like plist."
+  "Return the in-memory store and local cache as a readable plist."
   (let (highlights reviews files)
     (maphash (lambda (_id hl) (push hl highlights)) orgwise--highlights)
     (maphash (lambda (id rv) (push (plist-put (copy-sequence rv) :id id) reviews))
              orgwise--reviews)
     (maphash (lambda (_file info) (push info files)) orgwise--files)
-    (list :version orgwise--store-version
+    (list :version orgwise--cache-version
           :package orgwise-version
-          :saved (format-time-string "%Y-%m-%dT%H:%M:%S")
+          :saved (orgwise--timestamp)
+          :journal-fingerprint (orgwise--journal-fingerprint)
           :files (sort files (lambda (a b)
                                (string-lessp (plist-get a :file)
                                              (plist-get b :file))))
@@ -819,12 +946,16 @@ updated public plist.  The highlight id does not change."
                                    (string-lessp (plist-get a :id)
                                                  (plist-get b :id))))
           :reviewed-days orgwise--reviewed-days
-          :hotd orgwise--hotd)))
+          :hotd orgwise--hotd
+          :tuning (orgwise--hash-to-alist orgwise--tuning)
+          :promotions (orgwise--hash-to-alist orgwise--promotions)
+          :pruned (hash-table-keys orgwise--pruned)
+          :relinks (orgwise--hash-to-alist orgwise--relinks))))
 
 (defun orgwise--save ()
-  "Write the in-memory store to disk atomically."
+  "Write the local rebuildable cache to disk atomically."
   (let* ((dir (orgwise-store-directory))
-         (file (orgwise-store-file))
+         (file (orgwise-cache-file))
          (tmp (concat file ".tmp"))
          (print-length nil)
          (print-level nil)
@@ -832,7 +963,7 @@ updated public plist.  The highlight id does not change."
          (coding-system-for-write 'utf-8-unix))
     (make-directory dir t)
     (with-temp-file tmp
-      (insert ";;; Orgwise store.  Rewrite this file only through Orgwise.\n")
+      (insert ";;; Orgwise local cache.  Safe to delete; rebuilt from Org files and events/.\n")
       (pp (orgwise--state-alist) (current-buffer)))
     (rename-file tmp file t)))
 
@@ -850,30 +981,311 @@ updated public plist.  The highlight id does not change."
   (dolist (rv (plist-get data :reviews))
     (when (plist-get rv :id)
       (puthash (plist-get rv :id) rv orgwise--reviews)))
+  (dolist (cell (plist-get data :tuning))
+    (puthash (car cell) (cdr cell) orgwise--tuning))
+  (dolist (cell (plist-get data :promotions))
+    (puthash (car cell) (cdr cell) orgwise--promotions))
+  (dolist (id (plist-get data :pruned))
+    (puthash id t orgwise--pruned))
+  (dolist (cell (plist-get data :relinks))
+    (puthash (car cell) (cdr cell) orgwise--relinks))
   (setq orgwise--loaded t))
 
-(defun orgwise--load ()
-  "Read the store if it exists.  A corrupt file is renamed aside."
-  (let ((file (orgwise-store-file)))
-    (when (file-readable-p file)
+(defun orgwise--migrate-v1-store ()
+  "Migrate a v0.1.0 `store.eld' into the per-host event journal and cache.
+Returns non-nil when migration was performed."
+  (let ((v1-file (orgwise-store-file))
+        (events-dir (orgwise-events-directory)))
+    (when (and (file-readable-p v1-file)
+               (not (file-directory-p events-dir)))
       (condition-case err
           (let ((data (with-temp-buffer
-                        (insert-file-contents file)
+                        (insert-file-contents v1-file)
                         (goto-char (point-min))
                         (read (current-buffer)))))
             (if (and (listp data) (eq (plist-get data :version) orgwise--store-version))
-                (orgwise--install-state data)
-              (orgwise--quarantine file "unsupported")
-              (message "Orgwise: %s has an unsupported store version; starting empty" file)))
+                (progn
+                  (orgwise--install-state data)
+                  (orgwise-journal-append
+                   'baseline
+                   :reviews (plist-get data :reviews)
+                   :reviewed-days (plist-get data :reviewed-days)
+                   :hotd (plist-get data :hotd))
+                  (rename-file v1-file (concat v1-file ".v1.bak") t)
+                  t)
+              (orgwise--quarantine v1-file "unsupported")
+              (message "Orgwise: %s has an unsupported store version; starting empty" v1-file)
+              nil))
         (error
-         (orgwise--quarantine file "bad")
+         (orgwise--quarantine v1-file "bad")
          (message "Orgwise: could not read %s (%s); starting empty"
-                  file (error-message-string err)))))))
+                  v1-file (error-message-string err))
+         nil)))))
+
+(defun orgwise--load ()
+  "Read the local cache and replay any new Journal Events.
+Migrates a legacy v0.1.0 `store.eld' automatically when no
+`events/' directory exists yet.  A corrupt cache file is renamed
+aside and rebuilt from events."
+  (unless (orgwise--migrate-v1-store)
+    (let ((cache (orgwise-cache-file))
+          (loaded-cache nil))
+      (when (file-readable-p cache)
+        (condition-case err
+            (let ((data (with-temp-buffer
+                          (insert-file-contents cache)
+                          (goto-char (point-min))
+                          (read (current-buffer)))))
+              (if (and (listp data) (eq (plist-get data :version) orgwise--cache-version))
+                  (progn
+                    (orgwise--install-state data)
+                    (setq loaded-cache data))
+                (orgwise--quarantine cache "unsupported")
+                (message "Orgwise: %s has an unsupported cache version; rebuilding" cache)))
+          (error
+           (orgwise--quarantine cache "bad")
+           (message "Orgwise: could not read %s (%s); rebuilding"
+                    cache (error-message-string err)))))
+      (let ((fp (orgwise--journal-fingerprint)))
+        (cond
+         ((and loaded-cache (equal (plist-get loaded-cache :journal-fingerprint) fp))
+          nil)
+         (fp
+          (orgwise--replay-journal)
+          (when loaded-cache
+            (orgwise--save))))))))
 
 (defun orgwise--quarantine (file reason)
   "Rename FILE to a sidecar ending in REASON so it is not loaded again."
   (let ((dest (concat file "." reason)))
     (ignore-errors (rename-file file dest t))))
+
+;;; Event-sourced per-host journal
+
+(defun orgwise--journal-files ()
+  "Return sorted absolute paths of all per-host journal files."
+  (let ((dir (orgwise-events-directory)))
+    (when (file-directory-p dir)
+      (sort
+       (cl-remove-if-not
+        (lambda (f)
+          (let ((name (file-name-nondirectory f)))
+            (and (file-regular-p f)
+                 (file-readable-p f)
+                 (string-suffix-p ".eld" name)
+                 (not (string-prefix-p "." name))
+                 (not (string-prefix-p "#" name))
+                 (not (string-suffix-p "~" name)))))
+        (directory-files dir t))
+       #'string-lessp))))
+
+(defun orgwise--read-journal-file (file)
+  "Read all event sexps from journal FILE, returning a list of plists."
+  (let (events)
+    (when (file-readable-p file)
+      (with-temp-buffer
+        (insert-file-contents file)
+        (goto-char (point-min))
+        (condition-case nil
+            (while t
+              (let ((ev (read (current-buffer))))
+                (when (listp ev)
+                  (push ev events))))
+          (end-of-file nil))))
+    (nreverse events)))
+
+(defun orgwise--event-less-p (a b)
+  "Return non-nil when event A sorts before event B.
+Ordering is deterministic by (timestamp, host, seq)."
+  (let ((ta (or (plist-get a :ts) ""))
+        (tb (or (plist-get b :ts) "")))
+    (if (not (string= ta tb))
+        (string-lessp ta tb)
+      (let ((ha (or (plist-get a :host) ""))
+            (hb (or (plist-get b :host) "")))
+        (if (not (string= ha hb))
+            (string-lessp ha hb)
+          (< (or (plist-get a :seq) 0)
+             (or (plist-get b :seq) 0)))))))
+
+(defun orgwise--read-all-events ()
+  "Read and sort all Journal Events across all host files."
+  (let (all)
+    (clrhash orgwise--host-seqs)
+    (dolist (file (orgwise--journal-files))
+      (dolist (ev (orgwise--read-journal-file file))
+        (let ((host (plist-get ev :host))
+              (seq (plist-get ev :seq)))
+          (when (and (stringp host) (integerp seq))
+            (puthash host (max seq (gethash host orgwise--host-seqs 0))
+                     orgwise--host-seqs)))
+        (push ev all)))
+    (sort all #'orgwise--event-less-p)))
+
+(defun orgwise--resolve-undone-ids (events)
+  "Return a hash table of event ids cancelled by active undo events in EVENTS."
+  (let ((undone (make-hash-table :test #'equal)))
+    (dolist (ev (reverse events))
+      (when (and (eq (plist-get ev :type) 'undo)
+                 (not (gethash (plist-get ev :id) undone)))
+        (let ((target (plist-get ev :target)))
+          (when target
+            (puthash target t undone)))))
+    undone))
+
+(defun orgwise--bump-review-day (date)
+  "Increment the review count for DATE in `orgwise--reviewed-days'."
+  (let ((cell (assoc date orgwise--reviewed-days)))
+    (if cell
+        (setcdr cell (1+ (cdr cell)))
+      (push (cons date 1) orgwise--reviewed-days))))
+
+(defun orgwise--apply-event (event)
+  "Apply one active journal EVENT to in-memory projected state."
+  (let ((type (plist-get event :type)))
+    (pcase type
+      ('baseline
+       (setq orgwise--reviewed-days
+             (mapcar (lambda (c) (cons (car c) (cdr c)))
+                     (plist-get event :reviewed-days))
+             orgwise--hotd (copy-sequence (plist-get event :hotd)))
+       (dolist (rv (plist-get event :reviews))
+         (let ((id (plist-get rv :id)))
+           (when id
+             (puthash id (copy-sequence rv) orgwise--reviews)))))
+      ('grade
+       (let* ((id (plist-get event :hid))
+              (grade (plist-get event :grade))
+              (date (plist-get event :date))
+              (card (or (gethash id orgwise--reviews)
+                        (orgwise--new-review date))))
+         (unless (fboundp 'orgwise-sm2-apply)
+           (require 'orgwise-review))
+         (puthash id (orgwise-sm2-apply card grade date) orgwise--reviews)
+         (orgwise--bump-review-day date)))
+      ('mute
+       (let* ((id (plist-get event :hid))
+              (card (copy-sequence
+                     (or (gethash id orgwise--reviews)
+                         (orgwise--new-review (orgwise-today))))))
+         (setq card (plist-put card :muted t))
+         (puthash id card orgwise--reviews)))
+      ('unmute
+       (let* ((id (plist-get event :hid))
+              (card (copy-sequence
+                     (or (gethash id orgwise--reviews)
+                         (orgwise--new-review (orgwise-today))))))
+         (setq card (plist-put card :muted nil))
+         (puthash id card orgwise--reviews)))
+      ('tag-add
+       (let* ((id (plist-get event :hid))
+              (tag (plist-get event :tag))
+              (card (copy-sequence
+                     (or (gethash id orgwise--reviews)
+                         (orgwise--new-review (orgwise-today)))))
+              (tags (orgwise--uniq (append (plist-get card :tags) (list tag)))))
+         (setq card (plist-put card :tags tags))
+         (puthash id card orgwise--reviews)))
+      ('tag-remove
+       (let* ((id (plist-get event :hid))
+              (tag (plist-get event :tag))
+              (card (copy-sequence
+                     (or (gethash id orgwise--reviews)
+                         (orgwise--new-review (orgwise-today)))))
+              (tags (cl-remove tag (plist-get card :tags) :test #'equal)))
+         (setq card (plist-put card :tags tags))
+         (puthash id card orgwise--reviews)))
+      ('tune
+       (let ((key (cons (plist-get event :scope) (plist-get event :target)))
+             (level (plist-get event :level)))
+         (if (or (null level) (eq level 'normal))
+             (remhash key orgwise--tuning)
+           (puthash key level orgwise--tuning))))
+      ('hotd-pick
+       (let* ((date (plist-get event :date))
+              (id (plist-get event :hid))
+              (card (copy-sequence
+                     (or (gethash id orgwise--reviews)
+                         (orgwise--new-review date)))))
+         (setq orgwise--hotd (list :date date :id id))
+         (setq card (plist-put card :hotd-count
+                               (1+ (or (plist-get card :hotd-count) 0))))
+         (setq card (plist-put card :last-hotd date))
+         (puthash id card orgwise--reviews)))
+      ('promote
+       (let* ((id (plist-get event :hid))
+              (target (plist-get event :target))
+              (existing (gethash id orgwise--promotions)))
+         (when target
+           (puthash id (orgwise--uniq (append existing (list target)))
+                    orgwise--promotions))))
+      ('relink
+       (let* ((from (plist-get event :from))
+              (to (plist-get event :to))
+              (old-card (gethash from orgwise--reviews)))
+         (when (and from to)
+           (when old-card
+             (puthash to (copy-sequence old-card) orgwise--reviews))
+           (puthash from t orgwise--pruned)
+           (puthash from to orgwise--relinks))))
+      ('prune
+       (let ((id (plist-get event :hid)))
+         (when id
+           (puthash id t orgwise--pruned))))
+      ('undo nil))))
+
+(defun orgwise--replay-journal ()
+  "Replay all per-host Journal Events into in-memory projected state."
+  (let* ((events (orgwise--read-all-events))
+         (undone (orgwise--resolve-undone-ids events)))
+    (orgwise--reset-projected-state)
+    (dolist (ev events)
+      (unless (gethash (plist-get ev :id) undone)
+        (orgwise--apply-event ev)))))
+
+(defun orgwise--next-seq (host)
+  "Return the next sequence number for HOST."
+  (let ((cur (gethash host orgwise--host-seqs)))
+    (unless cur
+      (let ((max-seq 0))
+        (dolist (ev (orgwise--read-journal-file (orgwise-host-journal-file host)))
+          (let ((s (plist-get ev :seq)))
+            (when (and (integerp s) (> s max-seq))
+              (setq max-seq s))))
+        (setq cur max-seq)))
+    (let ((next (1+ cur)))
+      (puthash host next orgwise--host-seqs)
+      next)))
+
+(defun orgwise-journal-append (type &rest payload)
+  "Append an immutable Journal Event of TYPE with PAYLOAD to this host's log.
+Updates projected state and saves the local cache.  Return the event plist."
+  (let* ((host (orgwise--host-id))
+         (seq (orgwise--next-seq host))
+         (event (append (list :id (format "%s:%d" host seq)
+                              :type type
+                              :ts (orgwise--timestamp)
+                              :host host
+                              :seq seq)
+                        payload))
+         (dir (orgwise-events-directory))
+         (file (orgwise-host-journal-file host))
+         (print-length nil)
+         (print-level nil)
+         (print-circle nil)
+         (coding-system-for-write 'utf-8-unix))
+    (make-directory dir t)
+    (write-region (concat (prin1-to-string event) "\n") nil file t 'silent)
+    (if (eq type 'undo)
+        (orgwise--replay-journal)
+      (orgwise--apply-event event))
+    (orgwise--save)
+    event))
+
+(defun orgwise-undo (event-id)
+  "Append a compensating undo Journal Event for EVENT-ID and replay state."
+  (orgwise--ensure)
+  (orgwise-journal-append 'undo :target event-id))
 
 (provide 'orgwise-index)
 

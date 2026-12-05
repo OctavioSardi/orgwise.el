@@ -234,7 +234,7 @@ property is not inherited: a heading only claims its own ids."
         (split-string (string-trim raw))))))
 
 (defun orgwise--source-at-point (file-meta)
-  "Return (:title :url :author :site) for the entry at point.
+  "Return (:title :url :id :author :site) for the entry at point.
 FILE-META is the plist from `orgwise--file-meta'."
   (let* ((url (orgwise--urlish (org-entry-get nil "URL" t)))
          (roam (orgwise--urlish (org-entry-get nil "ROAM_REFS" t)))
@@ -245,6 +245,10 @@ FILE-META is the plist from `orgwise--file-meta'."
                          (orgwise--urlish src-kw)
                          (orgwise--urlish src-prop)
                          (orgwise--urlish (orgwise--heading-link))))
+         (raw-id (org-entry-get nil "ID" t))
+         (source-id (and (stringp raw-id)
+                         (not (string-empty-p (string-trim raw-id)))
+                         (string-trim raw-id)))
          (author (or (org-entry-get nil "AUTHOR" t)
                      (plist-get file-meta :author)))
          (site (org-entry-get nil "SITE" t))
@@ -252,7 +256,7 @@ FILE-META is the plist from `orgwise--file-meta'."
                     (and roam (orgwise--heading-defining "ROAM_REFS"))
                     (plist-get file-meta :title)
                     (orgwise--current-heading))))
-    (list :title title :url source-url :author author :site site)))
+    (list :title title :url source-url :id source-id :author author :site site)))
 
 (defun orgwise--plain-snippet (text)
   "Return TEXT with hl: links reduced to their description."
@@ -382,6 +386,7 @@ skipped.  Archived subtrees are skipped when
                                   :file-tags (plist-get meta :file-tags)
                                   :source-title (plist-get source :title)
                                   :source-url (plist-get source :url)
+                                  :source-id (plist-get source :id)
                                   :author (plist-get source :author)
                                   :site (plist-get source :site)
                                   :line (line-number-at-pos (plist-get hl :beg))
