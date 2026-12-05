@@ -780,6 +780,7 @@
          (emacs (expand-file-name invocation-name invocation-directory))
          (files '("orgwise.el" "orgwise-parse.el" "orgwise-index.el"
                   "orgwise-author.el" "orgwise-review.el" "orgwise-browse.el"
+                  "orgwise-missing.el"
                   "orgwise-import.el")))
     (unwind-protect
         (progn
@@ -810,7 +811,8 @@
                       (require 'orgwise)
                       (dolist (mode '(orgwise-review-mode
                                       orgwise-browse-mode
-                                      orgwise-stats-mode))
+                                      orgwise-stats-mode
+                                      orgwise-missing-mode))
                         (with-temp-buffer
                           (funcall mode)))
                       (let ((review-entry
@@ -821,17 +823,23 @@
                                       :key #'cadr :test #'eq))
                             (stats-entry
                              (cl-find orgwise-stats-mode-map orgwise-test-evil-keys
+                                      :key #'cadr :test #'eq))
+                            (missing-entry
+                             (cl-find orgwise-missing-mode-map orgwise-test-evil-keys
                                       :key #'cadr :test #'eq)))
                         (unless (and (eq (alist-get 'orgwise-review-mode orgwise-test-evil-states) 'normal)
                                      (eq (alist-get 'orgwise-browse-mode orgwise-test-evil-states) 'normal)
-                                     (eq (alist-get 'orgwise-stats-mode orgwise-test-evil-states) 'normal))
+                                     (eq (alist-get 'orgwise-stats-mode orgwise-test-evil-states) 'normal)
+                                     (eq (alist-get 'orgwise-missing-mode orgwise-test-evil-states) 'normal))
                           (error "Missing evil-set-initial-state: %S" orgwise-test-evil-states))
-                        (unless (and review-entry browse-entry stats-entry)
-                          (error "Missing evil-define-key* entries: review=%S browse=%S stats=%S"
-                                 (and review-entry t) (and browse-entry t) (and stats-entry t)))
+                        (unless (and review-entry browse-entry stats-entry missing-entry)
+                          (error "Missing evil-define-key* entries: review=%S browse=%S stats=%S missing=%S"
+                                 (and review-entry t) (and browse-entry t) (and stats-entry t)
+                                 (and missing-entry t)))
                         (unless (and (memq 'orgwise-review-mode orgwise-test-evil-normal-modes)
                                      (memq 'orgwise-browse-mode orgwise-test-evil-normal-modes)
-                                     (memq 'orgwise-stats-mode orgwise-test-evil-normal-modes))
+                                     (memq 'orgwise-stats-mode orgwise-test-evil-normal-modes)
+                                     (memq 'orgwise-missing-mode orgwise-test-evil-normal-modes))
                           (error "Missing evil-normal-state calls: %S" orgwise-test-evil-normal-modes))))))
                  (output-buf (generate-new-buffer " *orgwise-elc-test*"))
                  (status nil))
@@ -1149,6 +1157,171 @@
         (should (equal (alist-get 'color_role item) "Question"))
         (should (eq (alist-get 'excluded json-tuning) :false))
         (should (= (alist-get 'multiplier json-tuning) 0.5))))))
+
+;;; Missing highlights triage (Re-link & Prune)
+
+(ert-deftest orgwise-prune-excludes-from-views-and-stats ()
+  (orgwise-with-temp-home
+    (let* ((file (orgwise-test-write
+                  "notes.org"
+                  (concat "#+title: Notes\n\n"
+                          "* Ch 1\n"
+                          "[[hl:yellow][Keep this active highlight.]]\n"
+                          "[[hl:blue][Remove this highlight soon.]]\n")))
+           (_ (orgwise-index))
+           (missing-id (plist-get (orgwise-test-find "Remove this highlight soon.") :id)))
+      ;; Remove the second highlight so it becomes missing.
+      (let ((updated (concat "#+title: Notes\n\n* Ch 1\n"
+                             "[[hl:yellow][Keep this active highlight.]]\n")))
+        (with-temp-file file (insert updated))
+        (orgwise-index)
+        (should (cl-find missing-id (orgwise-highlights :include-missing t)
+                         :key (lambda (hl) (plist-get hl :id)) :test #'equal))
+        ;; Prune the missing highlight.
+        (orgwise-prune missing-id)
+        ;; Org file must remain untouched.
+        (should (equal (with-temp-buffer (insert-file-contents file) (buffer-string))
+                       updated))
+        ;; Excluded from default and :include-missing queries.
+        (should-not (cl-find missing-id (orgwise-highlights :include-missing t :include-muted t)
+                             :key (lambda (hl) (plist-get hl :id)) :test #'equal))
+        ;; Still queryable when :include-pruned t is explicitly requested.
+        (should (cl-find missing-id
+                         (orgwise-highlights :include-missing t :include-muted t :include-pruned t)
+                         :key (lambda (hl) (plist-get hl :id)) :test #'equal))
+        ;; Excluded from orgwise-stats missing count.
+        (save-window-excursion
+          (orgwise-stats)
+          (with-current-buffer "*orgwise-stats*"
+            (should (string-match-p "1 active, 0 muted, 0 missing" (buffer-string)))))
+        ;; Persists across reset/reload via journal.
+        (orgwise--reset-state)
+        (should-not (cl-find missing-id (orgwise-highlights :include-missing t :include-muted t)
+                             :key (lambda (hl) (plist-get hl :id)) :test #'equal))
+        (let ((journal (with-temp-buffer
+                         (insert-file-contents (orgwise-host-journal-file))
+                         (buffer-string))))
+          (should (string-match-p ":type prune" journal))
+          (should-not (string-match-p (regexp-quote file) journal)))))))
+
+(ert-deftest orgwise-relink-transfers-history-and-replays-across-hosts ()
+  (orgwise-with-temp-home
+    (let* ((orgwise-host-id "host-a")
+           (file (orgwise-test-write
+                  "book.org"
+                  (concat "#+title: Deep Work\n\n"
+                          "* Ch 1\n"
+                          "[[hl:yellow][Original passage about deliberate practice.]]\n")))
+           (_ (orgwise-index))
+           (old-id (plist-get (orgwise-test-find "Original passage about deliberate practice.") :id)))
+      ;; Build full history on old-id.
+      (orgwise-grade old-id 'good "2026-04-01")
+      (orgwise-add-tag old-id "deep")
+      (orgwise-mute old-id)
+      (orgwise-journal-append 'promote :hid old-id :target "notes/evergreen.org")
+      ;; Rewrite the highlight beyond fuzzy rematch threshold.
+      (let ((updated (concat "#+title: Deep Work\n\n* Ch 1\n"
+                             "[[hl:yellow][Completely rewritten sentence on focus.]]\n")))
+        (with-temp-file file (insert updated))
+        (orgwise-index)
+        (let ((new-id (plist-get (orgwise-test-find "Completely rewritten sentence on focus.") :id)))
+          (should-not (equal old-id new-id))
+          (orgwise-add-tag new-id "fresh")
+          (orgwise-journal-append 'promote :hid new-id :target "notes/second.org")
+          ;; Re-link from a second host.
+          (let ((orgwise-host-id "host-b"))
+            (orgwise-relink old-id new-id)
+            (let ((journal (with-temp-buffer
+                             (insert-file-contents (orgwise-host-journal-file "host-b"))
+                             (buffer-string))))
+              (should (string-match-p ":type relink" journal))
+              (should-not (string-match-p (regexp-quote file) journal))))
+          ;; Org file untouched.
+          (should (equal (with-temp-buffer (insert-file-contents file) (buffer-string))
+                         updated))
+          ;; Verify on host-b immediately and after cross-host replay on host-a.
+          (dolist (host '("host-b" "host-a"))
+            (let ((orgwise-host-id host))
+              (orgwise--reset-state)
+              (let ((all (orgwise-highlights :include-missing t :include-muted t)))
+                (should-not (cl-find old-id all :key (lambda (h) (plist-get h :id)) :test #'equal))
+                (let ((target (cl-find new-id all :key (lambda (h) (plist-get h :id)) :test #'equal)))
+                  (should target)
+                  (should (= (plist-get target :interval) 1))
+                  (should (= (plist-get target :repetitions) 1))
+                  (should (equal (plist-get target :due) "2026-04-02"))
+                  (should (equal (plist-get target :last-review) "2026-04-01"))
+                  (should (plist-get target :muted))
+                  (should (member "deep" (plist-get target :review-tags)))
+                  (should (member "fresh" (plist-get target :review-tags)))
+                  (should (member "notes/evergreen.org" (plist-get target :promoted-to)))
+                  (should (member "notes/second.org" (plist-get target :promoted-to))))))))))))
+
+(ert-deftest orgwise-relink-candidates-rank-same-file-and-similarity ()
+  (orgwise-with-temp-home
+    (let* ((book (orgwise-test-write
+                  "book.org"
+                  (concat "#+title: Book\n\n* Ch 1\n"
+                          "[[hl:yellow][Deliberate practice builds deep skill over time.]]\n"
+                          "[[hl:yellow][Unrelated note about cooking pasta.]]\n"
+                          "[[hl:yellow][Deliberate practice creates lasting skill.]]\n")))
+           (_other (orgwise-test-write
+                    "other.org"
+                    (concat "#+title: Other\n\n* Ch 1\n"
+                            "[[hl:yellow][Deliberate practice builds deep skill quickly.]]\n"
+                            "[[hl:yellow][Completely different topic about astronomy.]]\n")))
+           (_ (orgwise-index))
+           (missing-id (plist-get (orgwise-test-find "Deliberate practice builds deep skill over time.") :id)))
+      ;; Remove the first highlight from book.org so it becomes missing.
+      (with-temp-file book
+        (insert (concat "#+title: Book\n\n* Ch 1\n"
+                        "[[hl:yellow][Unrelated note about cooking pasta.]]\n"
+                        "[[hl:yellow][Deliberate practice creates lasting skill.]]\n")))
+      (orgwise-index)
+      (let* ((missing-hl (cl-find missing-id (orgwise-highlights :include-missing t)
+                                  :key (lambda (h) (plist-get h :id)) :test #'equal))
+             (cands (orgwise-relink-candidates missing-hl))
+             (texts (mapcar (lambda (h) (plist-get h :text)) cands)))
+        (should (plist-get missing-hl :missing))
+        (should (equal texts
+                       '("Deliberate practice creates lasting skill."
+                         "Unrelated note about cooking pasta."
+                         "Deliberate practice builds deep skill quickly."
+                         "Completely different topic about astronomy.")))))))
+
+(ert-deftest orgwise-missing-buffer-renders-and-actions-work ()
+  (orgwise-with-temp-home
+    (let* ((file (orgwise-test-write
+                  "book.org"
+                  (concat "#+title: My Book\n\n"
+                          "* Chapter One\n"
+                          "[[hl:yellow][Vanished passage text.]][fn:: My margin note]\n"
+                          "[[hl:green][Remaining active passage.]]\n")))
+           (_ (orgwise-index))
+           (missing-id (plist-get (orgwise-test-find "Vanished passage text.") :id)))
+      (orgwise-grade missing-id 'good "2026-04-01")
+      ;; Remove the first highlight so it becomes missing.
+      (with-temp-file file
+        (insert (concat "#+title: My Book\n\n* Chapter One\n"
+                        "[[hl:green][Remaining active passage.]]\n")))
+      (orgwise-index)
+      (save-window-excursion
+        (orgwise-missing)
+        (with-current-buffer "*orgwise-missing*"
+          (should (derived-mode-p 'orgwise-missing-mode))
+          (let ((content (buffer-string)))
+            (should (string-match-p "Vanished passage text\\." content))
+            (should (string-match-p "My margin note" content))
+            (should (string-match-p "My Book" content))
+            (should (string-match-p "book\\.org" content))
+            (should (string-match-p "Chapter One" content))
+            (should (string-match-p "2026-04-02" content)))
+          ;; Position on the missing highlight and prune it.
+          (goto-char (point-min))
+          (search-forward "Vanished passage text.")
+          (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t)))
+            (orgwise-missing-prune-at-point))
+          (should (string-match-p "No missing highlights" (buffer-string))))))))
 
 (ert-deftest orgwise-auto-index-mode-indexes-only-saved-file ()
   (orgwise-with-temp-home

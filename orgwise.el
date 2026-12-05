@@ -314,6 +314,7 @@ written directly."
 (require 'orgwise-author)
 (require 'orgwise-review)
 (require 'orgwise-browse)
+(require 'orgwise-missing)
 (require 'orgwise-import)
 
 (provide 'orgwise)
