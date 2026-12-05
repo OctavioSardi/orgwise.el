@@ -29,6 +29,7 @@
 (defvar orgwise-review-new-limit)
 (defvar orgwise-sm2-hard-factor)
 (defvar orgwise-sm2-easy-bonus)
+(defvar orgwise-max-interval)
 (defvar orgwise-agenda-block-limit)
 (defvar orgwise--highlights)
 (defvar orgwise--reviews)
@@ -65,13 +66,15 @@ EASE is the current EF as a float.  The result is at least 130."
          (delta (- 10 (* dq (+ 8 (* dq 2))))))
     (max 130 (+ cents delta))))
 
-(defun orgwise-sm2-apply (card grade today)
+(defun orgwise-sm2-apply (card grade today &optional multiplier)
   "Return the review plist after grading CARD with GRADE on TODAY.
 CARD is a plist with :ease, :interval, :repetitions and :lapses.
 :ease is the SM-2 EF as a float (2.5 for a new card), not a
 hundredth.  GRADE is `again', `hard', `good' or `easy'.  TODAY is
-YYYY-MM-DD.  Other keys on CARD (:muted, :tags, :hotd-count,
-:last-hotd) are copied through.
+YYYY-MM-DD.  Optional MULTIPLIER scales the resulting interval,
+with a minimum of 1 day, before capping at `orgwise-max-interval'.
+Other keys on CARD (:muted, :tags, :hotd-count, :last-hotd) are
+copied through.
 
 The ease update is SM-2.  Intervals: `again' resets to 1 day;
 the first successful review is 1 day; the second is 6 days, or 3
@@ -98,6 +101,12 @@ multiplies by `orgwise-sm2-easy-bonus'."
         (when (eq grade 'easy)
           (setq interval (orgwise--scale-interval interval orgwise-sm2-easy-bonus)))
         (setq reps (1+ reps)))
+      (when (and (numberp multiplier) (> multiplier 0) (/= multiplier 1.0))
+        (setq interval (orgwise--scale-interval interval multiplier)))
+      (when (and (boundp 'orgwise-max-interval)
+                 (integerp orgwise-max-interval)
+                 (> orgwise-max-interval 0))
+        (setq interval (min interval orgwise-max-interval)))
       (list :ease (/ ease-cents 100.0)
             :interval interval
             :repetitions reps
@@ -108,6 +117,28 @@ multiplies by `orgwise-sm2-easy-bonus'."
             :tags (plist-get card :tags)
             :hotd-count (or (plist-get card :hotd-count) 0)
             :last-hotd (plist-get card :last-hotd)))))
+
+(defun orgwise-preview-interval (hl grade &optional today)
+  "Preview the next interval and due date for HL under GRADE on TODAY.
+HL may be a highlight plist or a highlight id string.  TODAY
+defaults to the current date.  Does not mutate review state.
+Returns a plist `(:interval N :due DATE :multiplier M :excluded BOOL)'."
+  (orgwise--ensure)
+  (let* ((plist (if (stringp hl) (orgwise--public hl) hl))
+         (id (plist-get plist :id))
+         (today (or today (orgwise-today)))
+         (card (or (and id (gethash id orgwise--reviews))
+                   (list :ease (or (plist-get plist :ease) orgwise-sm2-default-ease)
+                         :interval (or (plist-get plist :interval) 0)
+                         :repetitions (or (plist-get plist :repetitions) 0)
+                         :lapses (or (plist-get plist :lapses) 0))))
+         (tuning (orgwise-highlight-tuning plist))
+         (mult (plist-get tuning :multiplier))
+         (next (orgwise-sm2-apply card grade today mult)))
+    (list :interval (plist-get next :interval)
+          :due (plist-get next :due)
+          :multiplier mult
+          :excluded (plist-get tuning :excluded))))
 
 (defun orgwise--record-review-day (today)
   "Count one review on TODAY in `orgwise--reviewed-days'."

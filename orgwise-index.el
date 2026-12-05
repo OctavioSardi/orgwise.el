@@ -30,6 +30,8 @@
 (defvar orgwise-inject-ids)
 (defvar orgwise-sync-before-open)
 (defvar orgwise-version)
+(defvar orgwise-tuning-multipliers)
+(defvar orgwise-tuning-clamp)
 
 (defvar orgwise--highlights (make-hash-table :test #'equal)
   "Hash table of highlight id to plist.")
@@ -64,7 +66,7 @@
 (defvar orgwise--loaded nil
   "Non-nil once the store has been read or found missing.")
 
-(declare-function orgwise-sm2-apply "orgwise-review" (card grade today))
+(declare-function orgwise-sm2-apply "orgwise-review" (card grade today &optional multiplier))
 
 (defconst orgwise--store-version 1
   "Version of the legacy v1 on-disk store.")
@@ -742,15 +744,21 @@ and :missing."
       (let* ((rv (or (gethash id orgwise--reviews) (orgwise--new-review nil)))
              (file-tags (plist-get hl :file-tags))
              (heading-tags (plist-get hl :heading-tags))
-             (review-tags (plist-get rv :tags)))
+             (review-tags (plist-get rv :tags))
+             (tags (orgwise--uniq (append file-tags heading-tags review-tags)))
+             (color (plist-get hl :color))
+             (skey (or (plist-get hl :source-key)
+                       (orgwise-source-key hl (plist-get hl :file))))
+             (tuning (orgwise--highlight-tuning-raw
+                      (list :source-key skey :color color :tags tags))))
         (list :id id
               :text (plist-get hl :text)
-              :color (plist-get hl :color)
+              :color color
+              :color-role (orgwise-color-role-label color)
               :note (plist-get hl :note)
               :source-title (plist-get hl :source-title)
               :source-url (plist-get hl :source-url)
-              :source-key (or (plist-get hl :source-key)
-                              (orgwise-source-key hl (plist-get hl :file)))
+              :source-key skey
               :author (plist-get hl :author)
               :site (plist-get hl :site)
               :file (plist-get hl :file)
@@ -761,7 +769,7 @@ and :missing."
               :file-tags (copy-sequence file-tags)
               :heading-tags (copy-sequence heading-tags)
               :review-tags (copy-sequence review-tags)
-              :tags (orgwise--uniq (append file-tags heading-tags review-tags))
+              :tags tags
               :first-seen (plist-get hl :first-seen)
               :content-hash (plist-get hl :content-hash)
               :missing (and (plist-get hl :missing) t)
@@ -772,7 +780,8 @@ and :missing."
               :lapses (or (plist-get rv :lapses) 0)
               :last-review (plist-get rv :last-review)
               :muted (and (plist-get rv :muted) t)
-              :hotd-count (or (plist-get rv :hotd-count) 0))))))
+              :hotd-count (or (plist-get rv :hotd-count) 0)
+              :tuning tuning)))))
 
 (defun orgwise--all-public (&optional include-missing)
   "Return public plists of every highlight.
@@ -857,7 +866,9 @@ this returns the whole due set."
     (sort (cl-remove-if-not
            (lambda (hl)
              (let ((due (plist-get hl :due)))
-               (and due (not (string-lessp date due)))))
+               (and due
+                    (not (string-lessp date due))
+                    (not (orgwise-tuning-excluded-p hl)))))
            (orgwise-highlights))
           (lambda (a b)
             (or (string-lessp (plist-get a :due) (plist-get b :due))
@@ -1277,10 +1288,12 @@ Ordering is deterministic by (timestamp, host, seq)."
               (grade (plist-get event :grade))
               (date (plist-get event :date))
               (card (or (gethash id orgwise--reviews)
-                        (orgwise--new-review date))))
+                        (orgwise--new-review date)))
+              (pub (and id (orgwise--public id)))
+              (mult (and pub (plist-get (orgwise--highlight-tuning-raw pub) :multiplier))))
          (unless (fboundp 'orgwise-sm2-apply)
            (require 'orgwise-review))
-         (puthash id (orgwise-sm2-apply card grade date) orgwise--reviews)
+         (puthash id (orgwise-sm2-apply card grade date mult) orgwise--reviews)
          (orgwise--bump-review-day date)))
       ('mute
        (let* ((id (plist-get event :hid))
@@ -1405,6 +1418,99 @@ Updates projected state and saves the local cache.  Return the event plist."
   "Append a compensating undo Journal Event for EVENT-ID and replay state."
   (orgwise--ensure)
   (orgwise-journal-append 'undo :target event-id))
+
+(defun orgwise--normalize-tuning-target (scope target)
+  "Validate and normalize TARGET for Frequency Tuning SCOPE.
+SCOPE must be `source', `tag' or `color'."
+  (unless (memq scope '(source tag color))
+    (user-error "Unknown tuning scope: %s" scope))
+  (unless (and (stringp target) (not (string-empty-p (string-trim target))))
+    (user-error "Tuning target must be a non-empty string: %S" target))
+  (let ((trimmed (string-trim target)))
+    (if (eq scope 'color)
+        (orgwise-resolve-color trimmed)
+      trimmed)))
+
+(defun orgwise--tuning-level-multiplier (level)
+  "Return the numeric multiplier for tuning LEVEL, or nil for exclusion."
+  (let ((table (if (boundp 'orgwise-tuning-multipliers)
+                   orgwise-tuning-multipliers
+                 '((more . 0.5) (normal . 1.0) (less . 2.0) (never . nil)))))
+    (if (or (null level) (eq level 'normal))
+        1.0
+      (let ((cell (assq level table)))
+        (if cell
+            (and (numberp (cdr cell)) (float (cdr cell)))
+          1.0)))))
+
+(defun orgwise--clamp-multiplier (mult)
+  "Clamp numeric multiplier MULT to `orgwise-tuning-clamp'."
+  (let* ((bounds (if (and (boundp 'orgwise-tuning-clamp)
+                          (consp orgwise-tuning-clamp))
+                     orgwise-tuning-clamp
+                   '(0.25 . 4.0)))
+         (lo (float (car bounds)))
+         (hi (float (cdr bounds))))
+    (min hi (max lo (float mult)))))
+
+;;;###autoload
+(defun orgwise-tune (scope target level)
+  "Set Frequency Tuning for SCOPE and TARGET to LEVEL.
+SCOPE is `source', `tag' or `color'.  LEVEL is `more', `normal',
+`less', `never' or nil (reset to `normal').  Persists a path-free
+`tune' Journal Event and returns the event plist."
+  (orgwise--ensure)
+  (let ((norm (orgwise--normalize-tuning-target scope target))
+        (lvl (or level 'normal)))
+    (unless (memq lvl '(more normal less never))
+      (user-error "Unknown tuning level: %s" lvl))
+    (orgwise-journal-append 'tune :scope scope :target norm :level lvl)))
+
+(defun orgwise-tuning-level (scope target)
+  "Return the Frequency Tuning level for SCOPE and TARGET.
+Returns `normal' when no override is stored."
+  (orgwise--ensure)
+  (let ((norm (orgwise--normalize-tuning-target scope target)))
+    (or (gethash (cons scope norm) orgwise--tuning) 'normal)))
+
+(defun orgwise--highlight-tuning-raw (hl)
+  "Compute the effective Frequency Tuning plist for highlight plist HL.
+Returns `(:excluded BOOL :multiplier FLOAT-OR-NIL)'."
+  (let* ((skey (or (plist-get hl :source-key)
+                   (orgwise-source-key hl (plist-get hl :file))))
+         (color (orgwise-resolve-color (plist-get hl :color)))
+         (tags (plist-get hl :tags))
+         (levels (list (gethash (cons 'source skey) orgwise--tuning)
+                       (gethash (cons 'color color) orgwise--tuning)))
+         (excluded nil)
+         (mult (orgwise-color-role-multiplier color)))
+    (dolist (tag tags)
+      (push (gethash (cons 'tag tag) orgwise--tuning) levels))
+    (dolist (lvl levels)
+      (when (and lvl (not (eq lvl 'normal)))
+        (let ((m (orgwise--tuning-level-multiplier lvl)))
+          (if (null m)
+              (setq excluded t)
+            (setq mult (* mult m))))))
+    (if excluded
+        (list :excluded t :multiplier nil)
+      (list :excluded nil :multiplier (orgwise--clamp-multiplier mult)))))
+
+(defun orgwise-highlight-tuning (hl)
+  "Return the effective Frequency Tuning plist for HL.
+HL may be a highlight plist or a highlight id string."
+  (orgwise--ensure)
+  (let ((plist (if (stringp hl) (orgwise--public hl) hl)))
+    (when plist
+      (orgwise--highlight-tuning-raw plist))))
+
+(defun orgwise-tuning-excluded-p (hl)
+  "Return non-nil when HL is excluded from review by a `never' tuning rule."
+  (and (plist-get (orgwise-highlight-tuning hl) :excluded) t))
+
+(defun orgwise-effective-multiplier (hl)
+  "Return the clamped Frequency Tuning multiplier for HL, or nil if excluded."
+  (plist-get (orgwise-highlight-tuning hl) :multiplier))
 
 (provide 'orgwise-index)
 
