@@ -183,6 +183,19 @@ The session also stops at `orgwise-review-limit'."
   :type 'integer
   :group 'orgwise)
 
+(defcustom orgwise-digest-limit 7
+  "Maximum number of highlights shown in one `orgwise-digest' session."
+  :type 'integer
+  :group 'orgwise)
+
+(defcustom orgwise-review-style 'card
+  "Preferred view opened by `orgwise-review'.
+When `card', open the Single-Card Review buffer (`*orgwise-review*').
+When `digest', open the scrollable Daily Digest (`*orgwise-digest*')."
+  :type '(choice (const :tag "Single-Card Review" card)
+                 (const :tag "Daily Digest" digest))
+  :group 'orgwise)
+
 (defcustom orgwise-sm2-hard-factor 1.2
   "Interval multiplier for a `hard' grade after the second review."
   :type 'float
@@ -384,6 +397,7 @@ invokes `org-capture' with this template key."
 (require 'orgwise-index)
 (require 'orgwise-author)
 (require 'orgwise-review)
+(require 'orgwise-digest)
 (require 'orgwise-browse)
 (require 'orgwise-missing)
 (require 'orgwise-actions)

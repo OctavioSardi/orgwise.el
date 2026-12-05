@@ -403,6 +403,7 @@ omitted.  Optional SCOPE is a plist supporting `:source-key',
     (define-key map (kbd "t") #'orgwise-review-tag)
     (define-key map (kbd "a") #'orgwise-act)
     (define-key map (kbd ".") #'orgwise-act)
+    (define-key map (kbd "v") #'orgwise-review-toggle-view)
     (define-key map (kbd "q") #'quit-window)
     (define-key map (kbd "?") #'describe-mode)
     map)
@@ -455,6 +456,7 @@ loads later."
  "t" #'orgwise-review-tag
  "a" #'orgwise-act
  "." #'orgwise-act
+ "v" #'orgwise-review-toggle-view
  "q" #'quit-window
  "?" #'describe-mode)
 
@@ -601,7 +603,7 @@ Return nil if the source file is unavailable."
                      keep-iv sooner-iv less-iv)
              'face 'orgwise-meta)
             (propertize
-             "[x/TAB] Context  [n] Note  [c] Colour  [t] Tags  [./a] Act  [o] Open  [q] Quit  [?] Help\n"
+             "[x/TAB] Context  [v] Digest  [n] Note  [c] Colour  [t] Tags  [./a] Act  [o] Open  [q] Quit  [?] Help\n"
              'face 'orgwise-meta))))
 
 (defun orgwise-review--show ()
@@ -774,30 +776,54 @@ bring it back."
               (choice (completing-read "Tag: " tags nil t)))
          (list :tag choice))))))
 
+(defvar orgwise-review-style)
+(declare-function orgwise-digest "orgwise-digest" (&optional scope))
+(declare-function orgwise-digest--open-session "orgwise-digest" (ids &optional scope))
+
+(defun orgwise-review--open-session (queue &optional scope)
+  "Open `*orgwise-review*' for ordered highlight QUEUE and optional SCOPE."
+  (let ((buf (get-buffer-create "*orgwise-review*")))
+    (with-current-buffer buf
+      (orgwise-review-mode)
+      (setq orgwise-review--queue (copy-sequence queue)
+            orgwise-review--done 0
+            orgwise-review--id nil
+            orgwise-review--undo-stack nil
+            orgwise-review--expanded-context nil
+            orgwise-review--scope scope)
+      (orgwise-review--show))
+    (pop-to-buffer buf)))
+
+(defun orgwise-review-toggle-view ()
+  "Switch the remaining review queue to the scrollable Daily Digest view."
+  (interactive)
+  (let ((remaining (copy-sequence orgwise-review--queue))
+        (scope orgwise-review--scope))
+    (if (null remaining)
+        (message "Orgwise: no highlights remaining in this session")
+      (require 'orgwise-digest)
+      (orgwise-digest--open-session remaining scope))))
+
 ;;;###autoload
 (defun orgwise-review (&optional scope)
-  "Review due highlights, one at a time.
-The session length follows `orgwise-review-limit' and
-`orgwise-review-new-limit'.  Optional SCOPE is a plist filtering
-the session (`:source-key', `:source', `:color', `:tag', `:ids',
-`:limit').  With a prefix argument, prompt for a scope.  Nothing
-is changed when the queue is empty."
+  "Review due highlights, respecting `orgwise-review-style'.
+When `orgwise-review-style' is `digest', open `orgwise-digest'
+instead of Single-Card Review.  The session length follows
+`orgwise-review-limit' and `orgwise-review-new-limit'.  Optional
+SCOPE is a plist filtering the session (`:source-key', `:source',
+`:color', `:tag', `:ids', `:limit').  With a prefix argument,
+prompt for a scope.  Nothing is changed when the queue is empty."
   (interactive (list (when current-prefix-arg (orgwise-review--read-scope))))
-  (orgwise--maybe-sync-before-open)
-  (let ((queue (orgwise-review-queue nil scope)))
-    (if (null queue)
-        (message "Orgwise: nothing due")
-      (let ((buf (get-buffer-create "*orgwise-review*")))
-        (with-current-buffer buf
-          (orgwise-review-mode)
-          (setq orgwise-review--queue queue
-                orgwise-review--done 0
-                orgwise-review--id nil
-                orgwise-review--undo-stack nil
-                orgwise-review--expanded-context nil
-                orgwise-review--scope scope)
-          (orgwise-review--show))
-        (pop-to-buffer buf)))))
+  (if (and (boundp 'orgwise-review-style)
+           (eq orgwise-review-style 'digest))
+      (progn
+        (require 'orgwise-digest)
+        (orgwise-digest scope))
+    (orgwise--maybe-sync-before-open)
+    (let ((queue (orgwise-review-queue nil scope)))
+      (if (null queue)
+          (message "Orgwise: nothing due")
+        (orgwise-review--open-session queue scope)))))
 
 ;;;###autoload
 (defun orgwise-review-scoped ()

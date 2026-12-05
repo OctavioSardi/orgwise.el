@@ -781,8 +781,8 @@
   (let* ((tmp (make-temp-file "orgwise-elc-test" t))
          (emacs (expand-file-name invocation-name invocation-directory))
          (files '("orgwise.el" "orgwise-parse.el" "orgwise-index.el"
-                  "orgwise-author.el" "orgwise-review.el" "orgwise-browse.el"
-                  "orgwise-missing.el" "orgwise-actions.el"
+                  "orgwise-author.el" "orgwise-review.el" "orgwise-digest.el"
+                  "orgwise-browse.el" "orgwise-missing.el" "orgwise-actions.el"
                   "orgwise-sources.el" "orgwise-import.el")))
     (unwind-protect
         (progn
@@ -812,6 +812,7 @@
                         (push major-mode orgwise-test-evil-normal-modes))
                       (require 'orgwise)
                       (dolist (mode '(orgwise-review-mode
+                                      orgwise-digest-mode
                                       orgwise-browse-mode
                                       orgwise-stats-mode
                                       orgwise-missing-mode
@@ -821,6 +822,9 @@
                           (funcall mode)))
                       (let ((review-entry
                              (cl-find orgwise-review-mode-map orgwise-test-evil-keys
+                                      :key #'cadr :test #'eq))
+                            (digest-entry
+                             (cl-find orgwise-digest-mode-map orgwise-test-evil-keys
                                       :key #'cadr :test #'eq))
                             (browse-entry
                              (cl-find orgwise-browse-mode-map orgwise-test-evil-keys
@@ -838,18 +842,20 @@
                              (cl-find orgwise-source-view-mode-map orgwise-test-evil-keys
                                       :key #'cadr :test #'eq)))
                         (unless (and (eq (alist-get 'orgwise-review-mode orgwise-test-evil-states) 'normal)
+                                     (eq (alist-get 'orgwise-digest-mode orgwise-test-evil-states) 'normal)
                                      (eq (alist-get 'orgwise-browse-mode orgwise-test-evil-states) 'normal)
                                      (eq (alist-get 'orgwise-stats-mode orgwise-test-evil-states) 'normal)
                                      (eq (alist-get 'orgwise-missing-mode orgwise-test-evil-states) 'normal)
                                      (eq (alist-get 'orgwise-sources-mode orgwise-test-evil-states) 'normal)
                                      (eq (alist-get 'orgwise-source-view-mode orgwise-test-evil-states) 'normal))
                           (error "Missing evil-set-initial-state: %S" orgwise-test-evil-states))
-                        (unless (and review-entry browse-entry stats-entry missing-entry
+                        (unless (and review-entry digest-entry browse-entry stats-entry missing-entry
                                      sources-entry source-view-entry)
-                          (error "Missing evil-define-key* entries: review=%S browse=%S stats=%S missing=%S sources=%S source-view=%S"
-                                 (and review-entry t) (and browse-entry t) (and stats-entry t)
+                          (error "Missing evil-define-key* entries: review=%S digest=%S browse=%S stats=%S missing=%S sources=%S source-view=%S"
+                                 (and review-entry t) (and digest-entry t) (and browse-entry t) (and stats-entry t)
                                  (and missing-entry t) (and sources-entry t) (and source-view-entry t)))
                         (unless (and (memq 'orgwise-review-mode orgwise-test-evil-normal-modes)
+                                     (memq 'orgwise-digest-mode orgwise-test-evil-normal-modes)
                                      (memq 'orgwise-browse-mode orgwise-test-evil-normal-modes)
                                      (memq 'orgwise-stats-mode orgwise-test-evil-normal-modes)
                                      (memq 'orgwise-missing-mode orgwise-test-evil-normal-modes)
@@ -2446,6 +2452,171 @@
         (should (equal (buffer-file-name) (file-truename file)))
         (when-let ((vis (find-buffer-visiting file)))
           (kill-buffer vis))))))
+
+(ert-deftest orgwise-digest-renders-limit-and-close-safety ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "digest.org"
+     (concat "#+title: Digest Book\n\n"
+             "* Chapter 1\n"
+             "[[hl:yellow][Digest passage one.]]\n\n"
+             "[[hl:green][Digest passage two.]]\n\n"
+             "[[hl:blue][Digest passage three.]]\n"))
+    (orgwise-index)
+    (let ((orgwise-digest-limit 2)
+          (due-before (length (orgwise-due))))
+      (should (= due-before 3))
+      (unwind-protect
+          (progn
+            (orgwise-digest)
+            (with-current-buffer "*orgwise-digest*"
+              (should (eq major-mode 'orgwise-digest-mode))
+              (let ((text (buffer-string)))
+                (should (string-match-p "Digest passage one\\." text))
+                (should (string-match-p "Digest passage two\\." text))
+                (should-not (string-match-p "Digest passage three\\." text))))
+            ;; Closing without acting must not grade or advance any highlight.
+            (with-current-buffer "*orgwise-digest*"
+              (quit-window t))
+            (should (= (length (orgwise-due)) 3)))
+        (when-let ((buf (get-buffer "*orgwise-digest*")))
+          (kill-buffer buf))))))
+
+(ert-deftest orgwise-digest-feedback-keep-all-and-undo ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "digest2.org"
+     (concat "#+title: Digest Feedback\n\n"
+             "* Notes\n"
+             "[[hl:yellow][Card alpha.]]\n\n"
+             "[[hl:green][Card beta.]]\n\n"
+             "[[hl:blue][Card gamma.]]\n\n"
+             "[[hl:purple][Card delta.]]\n"))
+    (orgwise-index)
+    (let ((id-a (plist-get (orgwise-test-find "Card alpha.") :id))
+          (id-b (plist-get (orgwise-test-find "Card beta.") :id))
+          (id-c (plist-get (orgwise-test-find "Card gamma.") :id))
+          (id-d (plist-get (orgwise-test-find "Card delta.") :id)))
+      (unwind-protect
+          (progn
+            (orgwise-digest (list :ids (list id-a id-b id-c id-d)))
+            (with-current-buffer "*orgwise-digest*"
+              ;; Card 1: Keep (good)
+              (orgwise-digest-keep)
+              (should (string-match-p "\\[Kept → " (buffer-string)))
+              (should (> (plist-get (orgwise--public id-a) :repetitions) 0))
+              ;; Card 2: Mute
+              (orgwise-digest-mute)
+              (should (string-match-p "\\[Muted\\]" (buffer-string)))
+              (should (plist-get (orgwise--public id-b) :muted))
+              ;; Keep all remaining (cards 3 and 4)
+              (orgwise-digest-keep-remaining)
+              (should (> (plist-get (orgwise--public id-c) :repetitions) 0))
+              (should (> (plist-get (orgwise--public id-d) :repetitions) 0))
+              (should (string-match-p "4/4 acted" (buffer-string)))
+              ;; Undo Keep all remaining in one stroke
+              (orgwise-digest-undo)
+              (should (= (plist-get (orgwise--public id-c) :repetitions) 0))
+              (should (= (plist-get (orgwise--public id-d) :repetitions) 0))
+              (should (string-match-p "2/4 acted" (buffer-string)))
+              ;; Undo Mute
+              (orgwise-digest-undo)
+              (should-not (plist-get (orgwise--public id-b) :muted))
+              ;; Skip card 2 and undo skip
+              (orgwise-digest-skip)
+              (should (string-match-p "\\[Skipped\\]" (buffer-string)))
+              (orgwise-digest-undo)
+              (should-not (string-match-p "\\[Skipped\\]" (buffer-string)))))
+        (when-let ((buf (get-buffer "*orgwise-digest*")))
+          (kill-buffer buf))))))
+
+(ert-deftest orgwise-digest-live-toggle-and-review-style ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "toggle.org"
+     (concat "#+title: Toggle Book\n\n"
+             "* Notes\n"
+             "[[hl:yellow][Toggle one.]]\n\n"
+             "[[hl:green][Toggle two.]]\n\n"
+             "[[hl:blue][Toggle three.]]\n"))
+    (orgwise-index)
+    (let ((id-1 (plist-get (orgwise-test-find "Toggle one.") :id))
+          (id-2 (plist-get (orgwise-test-find "Toggle two.") :id))
+          (id-3 (plist-get (orgwise-test-find "Toggle three.") :id)))
+      (unwind-protect
+          (progn
+            ;; orgwise-review-style = 'digest dispatches orgwise-review to Digest
+            (let ((orgwise-review-style 'digest))
+              (orgwise-review (list :ids (list id-1 id-2 id-3))))
+            (should (get-buffer "*orgwise-digest*"))
+            (with-current-buffer "*orgwise-digest*"
+              (should (eq major-mode 'orgwise-digest-mode))
+              ;; Act on card 1, then toggle to Single-Card Review
+              (orgwise-digest-keep)
+              (orgwise-digest-toggle-view))
+            ;; Single-Card Review should have ONLY the 2 remaining cards (id-2, id-3)
+            (with-current-buffer "*orgwise-review*"
+              (should (eq major-mode 'orgwise-review-mode))
+              (should (equal orgwise-review--queue (list id-2 id-3)))
+              ;; Act on id-2 in Single-Card Review, then toggle back to Digest
+              (orgwise-review-good)
+              (orgwise-review-toggle-view))
+            ;; Digest should now have ONLY the 1 remaining card (id-3)
+            (with-current-buffer "*orgwise-digest*"
+              (should (eq major-mode 'orgwise-digest-mode))
+              (should (equal orgwise-digest--ids (list id-3)))))
+        (dolist (name '("*orgwise-digest*" "*orgwise-review*"))
+          (when-let ((buf (get-buffer name)))
+            (kill-buffer buf)))))))
+
+(ert-deftest orgwise-digest-context-scope-and-parity ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "ctx-digest.org"
+     (concat "#+title: Context Digest\n\n"
+             "* Section\n"
+             "Preceding paragraph before highlight.\n\n"
+             "[[hl:green][Green insight for digest.]]\n\n"
+             "Following paragraph after highlight.\n\n"
+             "[[hl:yellow][Yellow note excluded by scope.]]\n"))
+    (orgwise-index)
+    (unwind-protect
+        (progn
+          ;; Scoped Digest by colour
+          (orgwise-digest '(:color "green"))
+          (with-current-buffer "*orgwise-digest*"
+            (let ((text (buffer-string)))
+              (should (string-match-p "Green insight for digest\\." text))
+              (should-not (string-match-p "Yellow note excluded by scope\\." text))
+              (should (string-match-p "\\[colour: green (Idea)\\]" text)))
+            ;; orgwise-highlight-at-point works inside a card
+            (let ((hl (orgwise-highlight-at-point)))
+              (should hl)
+              (should (equal (plist-get hl :text) "Green insight for digest.")))
+            ;; Inline multi-paragraph context toggle
+            (orgwise-digest-toggle-context)
+            (let ((expanded (buffer-string)))
+              (should (string-match-p "Context (expanded)" expanded))
+              (should (string-match-p "Preceding paragraph before highlight\\." expanded))
+              (should (string-match-p "Following paragraph after highlight\\." expanded)))
+            ;; Recolour in place
+            (orgwise-digest-recolor "blue")
+            (should (equal (plist-get (orgwise-test-find "Green insight for digest.")
+                                      :color)
+                           "blue"))
+            ;; Tag editing + Undo
+            (cl-letf (((symbol-function 'completing-read-multiple)
+                       (lambda (&rest _) '("digesttag"))))
+              (orgwise-digest-tag))
+            (should (member "digesttag"
+                            (plist-get (orgwise-test-find "Green insight for digest.")
+                                       :review-tags)))
+            (orgwise-digest-undo)
+            (should-not (member "digesttag"
+                                (plist-get (orgwise-test-find "Green insight for digest.")
+                                           :review-tags)))))
+      (when-let ((buf (get-buffer "*orgwise-digest*")))
+        (kill-buffer buf)))))
 
 (provide 'orgwise-tests)
 ;;; orgwise-tests.el ends here
