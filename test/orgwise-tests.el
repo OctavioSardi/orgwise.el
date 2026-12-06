@@ -2934,6 +2934,175 @@
               (kill-buffer output-buf))))
       (delete-directory tmp t))))
 
+(ert-deftest orgwise-parent-heading-tag-inheritance-indexed-and-live ()
+  "Nested headings inherit ancestor tags in `:heading-tags' without duplicating filetags."
+  (orgwise-with-temp-home
+    (let ((org-text
+           (concat
+            "#+title: Deep Notes\n"
+            "#+filetags: :filetag:shared:\n\n"
+            "* Parent :parent:shared:\n"
+            "** Child :child:\n"
+            "*** Leaf\n"
+            "[[hl:yellow][deeply nested quote]]\n")))
+      ;; 1. Indexed path: vault indexing, tag filtering, and Frequency Tuning.
+      (orgwise-test-write "nested.org" org-text)
+      (orgwise-index t)
+      (let ((hl (orgwise-test-find "deeply nested quote")))
+        (should hl)
+        (should (equal (plist-get hl :file-tags) '("filetag" "shared")))
+        (should (member "parent" (plist-get hl :heading-tags)))
+        (should (member "child" (plist-get hl :heading-tags)))
+        (should (member "shared" (plist-get hl :heading-tags)))
+        ;; #+filetags must NOT be duplicated into :heading-tags.
+        (should-not (member "filetag" (plist-get hl :heading-tags)))
+        ;; :tags unions file-tags and inherited heading-tags without duplicates.
+        (should (member "filetag" (plist-get hl :tags)))
+        (should (member "parent" (plist-get hl :tags)))
+        (should (member "child" (plist-get hl :tags)))
+        (should (= 1 (cl-count "shared" (plist-get hl :tags) :test #'equal)))
+        ;; Filtering by inherited ancestor tag finds the highlight.
+        (should (= 1 (length (orgwise-highlights :tag "parent"))))
+        (should (= 1 (length (orgwise-highlights :tag "child"))))
+        ;; Frequency Tuning on inherited ancestor tag applies to the highlight.
+        (orgwise-tune 'tag "parent" 'less)
+        (let ((tuned (orgwise-test-find "deeply nested quote")))
+          (should (= 2.0 (orgwise-effective-multiplier tuned)))))
+      ;; 2. Live unindexed Org buffer path via `orgwise-highlight-at-point'.
+      (with-temp-buffer
+        (insert org-text)
+        (org-mode)
+        (goto-char (point-min))
+        (search-forward "deeply nested quote")
+        (let ((live (orgwise-highlight-at-point)))
+          (should live)
+          (should (equal (plist-get live :file-tags) '("filetag" "shared")))
+          (should (member "parent" (plist-get live :heading-tags)))
+          (should (member "child" (plist-get live :heading-tags)))
+          (should (member "shared" (plist-get live :heading-tags)))
+          (should-not (member "filetag" (plist-get live :heading-tags)))
+          (should (member "filetag" (plist-get live :tags)))
+          (should (member "parent" (plist-get live :tags)))
+          (should (member "child" (plist-get live :tags)))
+          (should (= 1 (cl-count "shared" (plist-get live :tags) :test #'equal))))))))
+
+(ert-deftest orgwise-hyphenated-review-tags-lifecycle ()
+  "Hyphenated Review Tags work across add, remove, set, and bulk actions; invalid tags fail."
+  (orgwise-with-temp-home
+    (orgwise-test-write "tags.org" "* Notes\n[[hl:yellow][first quote]]\n[[hl:green][second quote]]\n")
+    (orgwise-index t)
+    (let* ((hl1 (orgwise-test-find "first quote"))
+           (hl2 (orgwise-test-find "second quote"))
+           (id1 (plist-get hl1 :id))
+           (id2 (plist-get hl2 :id)))
+      ;; Single add & remove with hyphenated tags.
+      (let ((after-add (orgwise-add-tag id1 "deep-work")))
+        (should (member "deep-work" (plist-get after-add :review-tags)))
+        (should (member "deep-work" (plist-get after-add :tags))))
+      (let ((after-rm (orgwise-remove-tag id1 "deep-work")))
+        (should-not (member "deep-work" (plist-get after-rm :review-tags))))
+      ;; Multi-tag set via `orgwise-set-review-tags'.
+      (orgwise-set-review-tags id1 '("deep-work" "follow-up"))
+      (let ((after-set (orgwise-test-find "first quote")))
+        (should (member "deep-work" (plist-get after-set :review-tags)))
+        (should (member "follow-up" (plist-get after-set :review-tags))))
+      ;; Bulk add & remove via Browse buffer.
+      (orgwise-browse)
+      (unwind-protect
+          (with-current-buffer "*orgwise-browse*"
+            (orgwise-browse-mark-all)
+            (orgwise-browse-bulk-add-tag "long-term")
+            (should (member "long-term" (plist-get (orgwise-test-find "first quote") :review-tags)))
+            (should (member "long-term" (plist-get (orgwise-test-find "second quote") :review-tags)))
+            (orgwise-browse-bulk-remove-tag "long-term")
+            (should-not (member "long-term" (plist-get (orgwise-test-find "first quote") :review-tags)))
+            (should-not (member "long-term" (plist-get (orgwise-test-find "second quote") :review-tags)))
+            ;; Bulk actions reject invalid tags.
+            (dolist (bad '("" "   " "has space" "has:colon"))
+              (should-error (orgwise-browse-bulk-add-tag bad) :type 'user-error)
+              (should-error (orgwise-browse-bulk-remove-tag bad) :type 'user-error)))
+        (when (get-buffer "*orgwise-browse*")
+          (kill-buffer "*orgwise-browse*")))
+      ;; Invalid tags (empty, whitespace, colon) still rejected everywhere.
+      (dolist (bad '("" "has space" "has\ttab" "has:colon" ":leading"))
+        (should-error (orgwise-add-tag id1 bad) :type 'user-error)
+        (should-error (orgwise-remove-tag id1 bad) :type 'user-error))
+      (dolist (bad '("has space" "has:colon"))
+        (should-error (orgwise-set-review-tags id2 (list bad)) :type 'user-error)))))
+
+(ert-deftest orgwise-highlight-region-rejects-overlapping-highlights ()
+  "`orgwise-highlight-region' rejects regions overlapping existing highlights or their notes."
+  (let ((initial "Before [[hl:yellow][existing passage]][fn:: keep note] after.\n"))
+    (with-temp-buffer
+      (org-mode)
+      (insert initial)
+      (let* ((hl-beg (save-excursion (goto-char (point-min)) (search-forward "[[hl:") (match-beginning 0)))
+             (hl-mid (save-excursion (goto-char (point-min)) (search-forward "existing") (point)))
+             (note-mid (save-excursion (goto-char (point-min)) (search-forward "keep") (point)))
+             (note-end (save-excursion (goto-char (point-min)) (search-forward "keep note]") (point))))
+        ;; 1. Fully containing the existing highlight and note.
+        (should-error (orgwise-highlight-region (point-min) (point-max) "green") :type 'user-error)
+        (should (equal (buffer-string) initial))
+        ;; 2. Partially overlapping the start of the highlight.
+        (should-error (orgwise-highlight-region (point-min) hl-mid "green") :type 'user-error)
+        (should (equal (buffer-string) initial))
+        ;; 3. Strictly inside the highlight.
+        (should-error (orgwise-highlight-region (+ hl-beg 2) hl-mid "green") :type 'user-error)
+        (should (equal (buffer-string) initial))
+        ;; 4. Partially overlapping the end of the highlight/note.
+        (should-error (orgwise-highlight-region hl-mid (point-max) "green") :type 'user-error)
+        (should (equal (buffer-string) initial))
+        ;; 5. Overlapping only the trailing [fn:: ...] inline note.
+        (should-error (orgwise-highlight-region note-mid note-end "green") :type 'user-error)
+        (should (equal (buffer-string) initial))
+        ;; 6. Adjacent non-overlapping region before the highlight succeeds.
+        (orgwise-highlight-region (point-min) (1- hl-beg) "blue")
+        (should (string-prefix-p "[[hl:blue][Before]] [[hl:yellow][existing passage]][fn:: keep note]"
+                                 (buffer-string))))
+      ;; 7. Adjacent non-overlapping region immediately after the note succeeds.
+      (let* ((after-start (save-excursion (goto-char (point-min)) (search-forward "keep note] ") (point)))
+             (after-end (save-excursion (goto-char (point-min)) (search-forward "after") (point))))
+        (orgwise-highlight-region after-start after-end "green")
+        (should (string-match-p "\\[fn:: keep note\\] \\[\\[hl:green\\]\\[after\\]\\]\\."
+                                (buffer-string)))))))
+
+(ert-deftest orgwise-highlight-at-point-ignores-skippable-blocks ()
+  "Highlight-at-point and Org authoring commands ignore `hl:' links in skippable blocks."
+  (let ((org-text
+         (concat
+          "* Blocks\n"
+          "#+begin_src org\n"
+          "[[hl:yellow][in src block]]\n"
+          "#+end_src\n"
+          "#+begin_example\n"
+          "[[hl:yellow][in example block]]\n"
+          "#+end_example\n"
+          "#+begin_export html\n"
+          "[[hl:yellow][in export block]]\n"
+          "#+end_export\n"
+          "#+begin_comment\n"
+          "[[hl:yellow][in comment block]]\n"
+          "#+end_comment\n"
+          "Outside [[hl:green][real highlight]] here.\n")))
+    (with-temp-buffer
+      (insert org-text)
+      (org-mode)
+      (dolist (marker '("in src block" "in example block"
+                        "in export block" "in comment block"))
+        (goto-char (point-min))
+        (search-forward marker)
+        (should (null (orgwise-highlight-at-point)))
+        (should-error (orgwise-recolor-highlight "blue") :type 'user-error)
+        (should-error (orgwise-unhighlight) :type 'user-error)
+        (should-error (orgwise-annotate-highlight) :type 'user-error)
+        (should (equal (buffer-string) org-text)))
+      ;; Real highlight outside skippable blocks is still detected.
+      (goto-char (point-min))
+      (search-forward "real highlight")
+      (let ((hl (orgwise-highlight-at-point)))
+        (should hl)
+        (should (equal (plist-get hl :text) "real highlight"))))))
+
 (ert-deftest orgwise-review-toggle-view-caps-at-digest-limit ()
   (orgwise-with-temp-home
     (orgwise-test-write

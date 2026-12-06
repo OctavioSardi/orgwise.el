@@ -321,11 +321,12 @@ properties are not headings and yield nil."
   (unless (org-before-first-heading-p)
     (mapcar #'orgwise-clean-heading (org-get-outline-path t))))
 
-(defun orgwise--local-tags ()
-  "Return tags set on the current heading, without file tags."
+(defun orgwise--heading-tags ()
+  "Return inherited heading tags at point, excluding file tags."
   (if (org-before-first-heading-p)
       nil
-    (mapcar #'substring-no-properties (org-get-tags nil t))))
+    (let ((org-file-tags nil))
+      (mapcar #'substring-no-properties (org-get-tags)))))
 
 (defun orgwise--heading-pos ()
   "Return the start of the heading containing point, or `point-min'."
@@ -501,7 +502,7 @@ skipped.  Archived subtrees are skipped when
                             hl
                             (list :heading-pos (orgwise--heading-pos)
                                   :heading (orgwise--outline)
-                                  :heading-tags (orgwise--local-tags)
+                                  :heading-tags (orgwise--heading-tags)
                                   :file-tags (plist-get meta :file-tags)
                                   :source-title (plist-get source :title)
                                   :source-url (plist-get source :url)

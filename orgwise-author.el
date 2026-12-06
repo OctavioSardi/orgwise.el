@@ -69,17 +69,26 @@ another package (such as `org-reader') already registered `hl:'."
 
 (defun orgwise--hl-link-at-point (&optional pos)
   "Return the `hl:' link plist at POS (default point), or nil.
-Matches when POS is anywhere inside the link or its trailing inline note."
+Matches when POS is anywhere inside the link or its trailing
+inline note.  Links inside skippable Org blocks are ignored."
   (let ((pt (or pos (point)))
+        (in-org (derived-mode-p 'org-mode))
         found)
     (save-excursion
-      (goto-char (point-min))
-      (while (and (not found) (re-search-forward orgwise-link-re nil t))
-        (let ((cand (orgwise--link-at-match)))
-          (when (and cand
-                     (<= (plist-get cand :beg) pt)
-                     (<= pt (plist-get cand :note-end)))
-            (setq found cand)))))
+      (save-match-data
+        (goto-char (point-min))
+        (while (and (not found) (re-search-forward orgwise-link-re nil t))
+          (let ((cand (orgwise--link-at-match)))
+            (cond
+             ((null cand)
+              (goto-char (1+ (match-beginning 0))))
+             ((and (<= (plist-get cand :beg) pt)
+                   (<= pt (plist-get cand :note-end)))
+              (unless (and in-org
+                           (save-excursion
+                             (goto-char (plist-get cand :beg))
+                             (orgwise--in-skippable-block-p)))
+                (setq found cand))))))))
     found))
 
 (defun orgwise--escape-highlight-body (text)
@@ -97,6 +106,31 @@ Matches when POS is anywhere inside the link or its trailing inline note."
         (user-error "Could not locate highlight colour at point"))
       (replace-match col t t nil 1))))
 
+(defun orgwise--region-overlaps-highlight-p (beg end)
+  "Return non-nil when region BEG..END overlaps any `hl:' highlight.
+Overlap includes the highlight link and its trailing `[fn:: ...]'
+inline note.  Links inside skippable Org blocks are ignored."
+  (let ((in-org (derived-mode-p 'org-mode))
+        (lo (min beg end))
+        (hi (max beg end))
+        overlap)
+    (save-excursion
+      (save-match-data
+        (goto-char (point-min))
+        (while (and (not overlap) (re-search-forward orgwise-link-re nil t))
+          (let ((cand (orgwise--link-at-match)))
+            (cond
+             ((null cand)
+              (goto-char (1+ (match-beginning 0))))
+             ((and (< lo (plist-get cand :note-end))
+                   (> hi (plist-get cand :beg)))
+              (unless (and in-org
+                           (save-excursion
+                             (goto-char (plist-get cand :beg))
+                             (orgwise--in-skippable-block-p)))
+                (setq overlap cand))))))))
+    overlap))
+
 ;;; Native Org authoring commands
 
 ;;;###autoload
@@ -104,7 +138,9 @@ Matches when POS is anywhere inside the link or its trailing inline note."
   "Wrap the region from BEG to END in Org `hl:' highlight links.
 COLOR may be a canonical colour name or Colour Role; when called
 interactively, prompt for it.  Regions spanning blank lines are
-split so no highlight crosses a paragraph boundary."
+split so no highlight crosses a paragraph boundary.  Signals a
+`user-error' without modifying the buffer if BEG..END overlaps an
+existing highlight or its inline note."
   (interactive
    (progn
      (unless (use-region-p)
@@ -112,6 +148,8 @@ split so no highlight crosses a paragraph boundary."
      (list (region-beginning) (region-end) (orgwise--read-color))))
   (when (= beg end)
     (user-error "Region is empty"))
+  (when (orgwise--region-overlaps-highlight-p beg end)
+    (user-error "Region overlaps an existing highlight"))
   (let* ((col (orgwise-resolve-color (or color orgwise-default-color)))
          (raw (buffer-substring-no-properties beg end))
          (parts nil)

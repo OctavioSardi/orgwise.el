@@ -116,8 +116,7 @@ setting `orgwise-highlight-at-point-function' buffer-locally.")
                      (ftags (plist-get fmeta :file-tags))
                      (htags (save-excursion
                               (goto-char pos)
-                              (and (not (org-before-first-heading-p))
-                                   (org-get-tags nil t))))
+                              (orgwise--heading-tags)))
                      (heading (save-excursion
                                 (goto-char pos)
                                 (and (not (org-before-first-heading-p))
