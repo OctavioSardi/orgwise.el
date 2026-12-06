@@ -371,10 +371,17 @@ FILE-META is the plist from `orgwise--file-meta'."
                     (orgwise--current-heading))))
     (list :title title :url source-url :id source-id :author author :site site)))
 
+(defun orgwise--strip-markup (text)
+  "Return TEXT with inline highlight links and notes stripped.
+Reduces `[[hl:COLOR][text]]' to `text' and removes `[fn:: ...]' inline
+notes while preserving paragraph breaks."
+  (let ((s (replace-regexp-in-string orgwise-link-re "\\2" (or text "") t)))
+    (setq s (replace-regexp-in-string (concat "[ \t]*" orgwise-note-re) "" s t))
+    (string-trim s)))
+
 (defun orgwise--plain-snippet (text)
   "Return TEXT with hl: links reduced to their description."
-  (let ((s (replace-regexp-in-string orgwise-link-re "\\2" (or text ""))))
-    (setq s (replace-regexp-in-string orgwise-note-re "" s))
+  (let ((s (orgwise--strip-markup text)))
     (setq s (replace-regexp-in-string "[ \t]*\n[ \t]*" " " s))
     (setq s (replace-regexp-in-string "[ \t]+" " " s))
     (string-trim s)))

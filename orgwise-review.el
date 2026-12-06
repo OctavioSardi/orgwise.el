@@ -521,7 +521,8 @@ Return nil if the source file is unavailable."
                      (skip-chars-backward " \t\n")
                      (point))))
           (when (< beg end)
-            (string-trim (buffer-substring-no-properties beg end))))))))
+            (orgwise--strip-markup
+             (buffer-substring-no-properties beg end))))))))
 
 (defun orgwise-review-toggle-context ()
   "Toggle live multi-paragraph context for the highlight on screen."
@@ -802,10 +803,19 @@ bring it back."
     (pop-to-buffer buf)))
 
 (defun orgwise-review-toggle-view ()
-  "Switch the remaining review queue to the scrollable Daily Digest view."
+  "Switch the remaining review queue to the scrollable Daily Digest view.
+Caps the handed-off batch to `orgwise-digest-limit' unless the session
+scope explicitly specifies `:limit' or `:ids'."
   (interactive)
-  (let ((remaining (copy-sequence orgwise-review--queue))
-        (scope orgwise-review--scope))
+  (let* ((scope orgwise-review--scope)
+         (explicit (and scope
+                        (or (plist-member scope :limit)
+                            (plist-member scope :ids))))
+         (remaining (copy-sequence orgwise-review--queue)))
+    (when (and (not explicit)
+               (integerp orgwise-digest-limit)
+               (> orgwise-digest-limit 0))
+      (setq remaining (seq-take remaining orgwise-digest-limit)))
     (if (null remaining)
         (message "Orgwise: no highlights remaining in this session")
       (require 'orgwise-digest)
@@ -923,11 +933,18 @@ CANDIDATES is empty."
          (not (plist-get hl :missing))
          (not (and rv (plist-get rv :muted))))))
 
+(defun orgwise--hotd-eligible-p (id)
+  "Return non-nil when ID is eligible for Highlight of the Day.
+Excludes missing, muted, pruned, and `never'-tuned highlights."
+  (and (orgwise--available-p id)
+       (not (gethash id orgwise--pruned))
+       (not (orgwise-tuning-excluded-p id))))
+
 (defun orgwise--hotd-candidates ()
   "Return ids eligible for the highlight of the day."
   (let (ids)
     (maphash (lambda (id _hl)
-               (when (orgwise--available-p id)
+               (when (orgwise--hotd-eligible-p id)
                  (push id ids)))
              orgwise--highlights)
     ids))
@@ -961,13 +978,13 @@ DATE is chosen."
   (let* ((date (or date (orgwise-today)))
          (sticky (and (equal date (plist-get orgwise--hotd :date))
                       (plist-get orgwise--hotd :id)))
-         (id (if (and sticky (orgwise--available-p sticky))
+         (id (if (and sticky (orgwise--hotd-eligible-p sticky))
                  sticky
                (orgwise-pick-hotd (orgwise--hotd-candidates)
                                   date
                                   (orgwise--impression-alist)))))
     (when id
-      (unless (and sticky (equal id sticky) (orgwise--available-p sticky))
+      (unless (and sticky (equal id sticky) (orgwise--hotd-eligible-p sticky))
         (orgwise-journal-append 'hotd-pick :date date :hid id))
       (orgwise--public id))))
 

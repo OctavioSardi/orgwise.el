@@ -3016,5 +3016,204 @@
         (should hl)
         (should (equal (plist-get hl :text) "real highlight"))))))
 
+(ert-deftest orgwise-review-toggle-view-caps-at-digest-limit ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "toggle-limit.org"
+     (concat "#+title: Toggle Limit\n\n"
+             "* Notes\n"
+             "[[hl:yellow][Batch item one.]]\n\n"
+             "[[hl:yellow][Batch item two.]]\n\n"
+             "[[hl:yellow][Batch item three.]]\n\n"
+             "[[hl:yellow][Batch item four.]]\n\n"
+             "[[hl:green][Batch item five.]]\n"))
+    (orgwise-index)
+    (let ((orgwise-review-style 'card)
+          (orgwise-review-limit 10)
+          (orgwise-review-new-limit 10)
+          (orgwise-digest-limit 2)
+          (ids (mapcar (lambda (text)
+                         (plist-get (orgwise-test-find text) :id))
+                       '("Batch item one." "Batch item two."
+                         "Batch item three." "Batch item four."))))
+      (unwind-protect
+          (progn
+            ;; Unscoped Single-Card Review -> Digest caps at orgwise-digest-limit.
+            (orgwise-review)
+            (let (expected-texts excluded-text)
+              (with-current-buffer "*orgwise-review*"
+                (should (= (length orgwise-review--queue) 5))
+                (setq expected-texts
+                      (mapcar (lambda (id) (plist-get (orgwise--public id) :text))
+                              (seq-take orgwise-review--queue 2))
+                      excluded-text
+                      (plist-get (orgwise--public (nth 2 orgwise-review--queue)) :text))
+                (orgwise-review-toggle-view))
+              (with-current-buffer "*orgwise-digest*"
+                (let ((text (buffer-string)))
+                  (should (string-match-p "0/2 acted" text))
+                  (dolist (item expected-texts)
+                    (should (string-match-p (regexp-quote item) text)))
+                  (should-not (string-match-p (regexp-quote excluded-text) text)))))
+            ;; Scoped without :limit or :ids -> still caps at orgwise-digest-limit.
+            (orgwise-review '(:color "yellow"))
+            (with-current-buffer "*orgwise-review*"
+              (orgwise-review-toggle-view))
+            (with-current-buffer "*orgwise-digest*"
+              (should (string-match-p "0/2 acted" (buffer-string))))
+            ;; Explicit :limit -> preserves all 4 items.
+            (orgwise-review '(:limit 4))
+            (with-current-buffer "*orgwise-review*"
+              (orgwise-review-toggle-view))
+            (with-current-buffer "*orgwise-digest*"
+              (should (string-match-p "0/4 acted" (buffer-string))))
+            ;; Explicit :ids -> preserves all 4 items.
+            (orgwise-review (list :ids ids))
+            (with-current-buffer "*orgwise-review*"
+              (orgwise-review-toggle-view))
+            (with-current-buffer "*orgwise-digest*"
+              (should (string-match-p "0/4 acted" (buffer-string)))))
+        (dolist (name '("*orgwise-digest*" "*orgwise-review*"))
+          (when-let ((buf (get-buffer name)))
+            (kill-buffer buf)))))))
+
+(ert-deftest orgwise-digest-backward-navigation-from-every-position ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "nav-digest.org"
+     (concat "#+title: Nav Digest\n\n"
+             "* Notes\n"
+             "[[hl:yellow][Nav card one.]]\n\n"
+             "[[hl:green][Nav card two.]]\n\n"
+             "[[hl:blue][Nav card three.]]\n"))
+    (orgwise-index)
+    (let ((id-1 (plist-get (orgwise-test-find "Nav card one.") :id))
+          (id-2 (plist-get (orgwise-test-find "Nav card two.") :id))
+          (id-3 (plist-get (orgwise-test-find "Nav card three.") :id)))
+      (unwind-protect
+          (progn
+            (orgwise-digest (list :ids (list id-1 id-2 id-3)))
+            (with-current-buffer "*orgwise-digest*"
+              ;; Start on card 1, step forward to card 2 and card 3.
+              (should (equal (plist-get (orgwise-highlight-at-point) :id) id-1))
+              (orgwise-digest-next-highlight)
+              (should (equal (plist-get (orgwise-highlight-at-point) :id) id-2))
+              (orgwise-digest-next-highlight)
+              (should (equal (plist-get (orgwise-highlight-at-point) :id) id-3))
+              ;; Backward from card 3 start -> card 2 -> card 1.
+              (orgwise-digest-prev-highlight)
+              (should (equal (plist-get (orgwise-highlight-at-point) :id) id-2))
+              (orgwise-digest-prev-highlight)
+              (should (equal (plist-get (orgwise-highlight-at-point) :id) id-1))
+              ;; Backward from card 1 stays on card 1.
+              (orgwise-digest-prev-highlight)
+              (should (equal (plist-get (orgwise-highlight-at-point) :id) id-1))
+              ;; Backward from middle of card 3 -> card 2 (must not skip to card 1).
+              (orgwise-digest-next-highlight)
+              (orgwise-digest-next-highlight)
+              (forward-char 15)
+              (should (equal (plist-get (orgwise-highlight-at-point) :id) id-3))
+              (orgwise-digest-prev-highlight)
+              (should (equal (plist-get (orgwise-highlight-at-point) :id) id-2))
+              ;; Backward from middle of card 2 -> card 1.
+              (forward-char 15)
+              (should (equal (plist-get (orgwise-highlight-at-point) :id) id-2))
+              (orgwise-digest-prev-highlight)
+              (should (equal (plist-get (orgwise-highlight-at-point) :id) id-1))
+              ;; Backward from point-max (end of final card) -> card 2.
+              (goto-char (point-max))
+              (orgwise-digest-prev-highlight)
+              (should (equal (plist-get (orgwise-highlight-at-point) :id) id-2))))
+        (when-let ((buf (get-buffer "*orgwise-digest*")))
+          (kill-buffer buf))))))
+
+(ert-deftest orgwise-live-context-strips-markup-preserving-paragraphs ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "clean-ctx.org"
+     (concat "#+title: Clean Context\n\n"
+             "* Chapter\n"
+             "Opening paragraph with [[hl:blue][an earlier highlight]][fn:: side note].\n\n"
+             "Middle paragraph with [[hl:yellow][the focal highlight]] [fn:: focal note] inside.\n\n"
+             "Closing paragraph with [[hl:green][a later highlight]][fn:: tail note].\n"))
+    (orgwise-index)
+    (let* ((hl (orgwise-test-find "the focal highlight"))
+           (id (plist-get hl :id))
+           (ctx (orgwise-live-context hl)))
+      (should ctx)
+      (should-not (string-match-p "\\[\\[hl:" ctx))
+      (should-not (string-match-p "\\[fn::" ctx))
+      (should (string-match-p
+               (regexp-quote
+                (concat "Opening paragraph with an earlier highlight.\n\n"
+                        "Middle paragraph with the focal highlight inside.\n\n"
+                        "Closing paragraph with a later highlight."))
+               ctx))
+      (unwind-protect
+          (progn
+            ;; Single-Card Review expanded context
+            (let ((orgwise-review-style 'card))
+              (orgwise-review (list :ids (list id))))
+            (with-current-buffer "*orgwise-review*"
+              (orgwise-review-toggle-context)
+              (let ((text (buffer-string)))
+                (should (string-match-p "Context (expanded)" text))
+                (should-not (string-match-p "\\[\\[hl:" text))
+                (should-not (string-match-p "\\[fn::" text))
+                (should (string-match-p
+                         "Opening paragraph with an earlier highlight\\.\n\nMiddle paragraph with the focal highlight inside\\.\n\nClosing paragraph with a later highlight\\."
+                         text))))
+            ;; Daily Digest expanded context
+            (orgwise-digest (list :ids (list id)))
+            (with-current-buffer "*orgwise-digest*"
+              (orgwise-digest-toggle-context)
+              (let ((text (buffer-string)))
+                (should (string-match-p "Context (expanded)" text))
+                (should-not (string-match-p "\\[\\[hl:" text))
+                (should-not (string-match-p "\\[fn::" text))
+                (should (string-match-p
+                         "Opening paragraph with an earlier highlight\\.\n\nMiddle paragraph with the focal highlight inside\\.\n\nClosing paragraph with a later highlight\\."
+                         text)))))
+        (dolist (name '("*orgwise-review*" "*orgwise-digest*"))
+          (when-let ((buf (get-buffer name)))
+            (kill-buffer buf)))))))
+
+(ert-deftest orgwise-hotd-excludes-pruned-and-never-tuned ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "hotd-a.org"
+     (concat "#+title: Source A\n\n"
+             "* Notes\n"
+             "[[hl:yellow][Pruned candidate.]]\n\n"
+             "[[hl:blue][Source never candidate.]]\n"))
+    (orgwise-test-write
+     "hotd-b.org"
+     (concat "#+title: Source B\n\n"
+             "* Tagged :skipme:\n"
+             "[[hl:green][Tag never candidate.]]\n\n"
+             "* Role\n"
+             "[[hl:purple][Color never candidate.]]\n\n"
+             "* Keep\n"
+             "[[hl:aqua][Eligible survivor.]]\n"))
+    (orgwise-index)
+    (let* ((hl-pruned (orgwise-test-find "Pruned candidate."))
+           (hl-source (orgwise-test-find "Source never candidate."))
+           (hl-survivor (orgwise-test-find "Eligible survivor."))
+           (skey-a (plist-get hl-source :source-key)))
+      ;; Prune one, and exclude others by Source, tag, and Colour Role.
+      (orgwise-prune (plist-get hl-pruned :id))
+      (orgwise-tune 'source skey-a 'never)
+      (orgwise-tune 'tag "skipme" 'never)
+      (orgwise-tune 'color "purple" 'never)
+      ;; Only the eligible survivor may be chosen across multiple dates.
+      (dolist (date '("2026-12-06" "2026-12-07" "2026-12-08"))
+        (let ((picked (orgwise-hotd date)))
+          (should picked)
+          (should (equal (plist-get picked :id)
+                         (plist-get hl-survivor :id)))))
+      ;; Tuning the sticky HOTD's colour to `never' invalidates the sticky pick.
+      (orgwise-tune 'color "aqua" 'never)
+      (should-not (orgwise-hotd "2026-12-08")))))
+
 (provide 'orgwise-tests)
 ;;; orgwise-tests.el ends here
