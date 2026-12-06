@@ -210,16 +210,24 @@ the current date, YYYY-MM-DD.  Signals when ID is unknown."
   "Clear the mute flag on highlight ID."
   (orgwise--set-muted id nil))
 
+(defun orgwise--validate-review-tag (tag)
+  "Validate Review Tag TAG, signalling a `user-error' if invalid.
+TAG must be a non-empty string of letters, digits, hyphens,
+underscores, @, # or % (no whitespace or colons).  Return TAG."
+  (unless (and (stringp tag) (string-match-p "\\`[[:alnum:]_@#%-]+\\'" tag))
+    (user-error "Invalid Review Tag: %s" tag))
+  tag)
+
 ;;;###autoload
 (defun orgwise-add-tag (id tag)
   "Add TAG to the review tags of highlight ID.
-TAG must be an Org tag: letters, digits, underscore, @, # or %.
-The Org file is unchanged.  Return the public plist."
+TAG must be a valid Review Tag: letters, digits, hyphens,
+underscore, @, # or %.  The Org file is unchanged.  Return the
+public plist."
   (orgwise--ensure)
   (unless (gethash id orgwise--highlights)
     (user-error "Unknown highlight: %s" id))
-  (unless (and (stringp tag) (string-match-p "\\`[[:alnum:]_@#%]+\\'" tag))
-    (user-error "Not an Org tag: %s" tag))
+  (orgwise--validate-review-tag tag)
   (orgwise-journal-append 'tag-add :hid id :tag tag)
   (orgwise--public id))
 
@@ -230,8 +238,7 @@ The Org file is unchanged.  Return the public plist."
   (orgwise--ensure)
   (unless (gethash id orgwise--highlights)
     (user-error "Unknown highlight: %s" id))
-  (unless (and (stringp tag) (string-match-p "\\`[[:alnum:]_@#%]+\\'" tag))
-    (user-error "Not an Org tag: %s" tag))
+  (orgwise--validate-review-tag tag)
   (orgwise-journal-append 'tag-remove :hid id :tag tag)
   (orgwise--public id))
 
@@ -261,8 +268,7 @@ event ids.  The Org file is never mutated."
          (to-remove (cl-remove-if (lambda (tag) (member tag cleaned)) current))
          (event-ids nil))
     (dolist (tag cleaned)
-      (unless (string-match-p "\\`[[:alnum:]_@#%]+\\'" tag)
-        (user-error "Not an Org tag: %s" tag)))
+      (orgwise--validate-review-tag tag))
     (dolist (tag to-add)
       (push (plist-get (orgwise-journal-append 'tag-add :hid id :tag tag) :id)
             event-ids))

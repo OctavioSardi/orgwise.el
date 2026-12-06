@@ -408,10 +408,8 @@ When FORCE is non-nil, re-render even if the highlight id did not change."
   "Add review TAG to all marked highlights (or the highlight at point)."
   (interactive
    (list (completing-read "Add review tag: " (orgwise-all-tags) nil nil)))
-  (let ((clean (string-trim tag))
+  (let ((clean (orgwise--validate-review-tag (string-trim tag)))
         (ids (orgwise-browse--target-ids)))
-    (when (string-empty-p clean)
-      (user-error "Tag cannot be empty"))
     (dolist (id ids)
       (orgwise-add-tag id clean))
     (orgwise-browse--refresh)))
@@ -420,10 +418,8 @@ When FORCE is non-nil, re-render even if the highlight id did not change."
   "Remove review TAG from all marked highlights (or the highlight at point)."
   (interactive
    (list (completing-read "Remove review tag: " (orgwise-all-tags) nil nil)))
-  (let ((clean (string-trim tag))
+  (let ((clean (orgwise--validate-review-tag (string-trim tag)))
         (ids (orgwise-browse--target-ids)))
-    (when (string-empty-p clean)
-      (user-error "Tag cannot be empty"))
     (dolist (id ids)
       (orgwise-remove-tag id clean))
     (orgwise-browse--refresh)))
