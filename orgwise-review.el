@@ -950,7 +950,7 @@ from the ids and how often each has been the highlight of the
 day, and it sticks for that DATE until the highlight disappears
 or is muted.  The impression count increases once, the first time
 DATE is chosen."
-  (orgwise--ensure)
+  (orgwise--sync-journal)
   (let* ((date (or date (orgwise-today)))
          (sticky (and (equal date (plist-get orgwise--hotd :date))
                       (plist-get orgwise--hotd :id)))

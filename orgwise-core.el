@@ -90,6 +90,14 @@ changed externally."
   :type 'boolean
   :group 'orgwise)
 
+(defcustom orgwise-auto-index t
+  "When non-nil, enable `orgwise-auto-index-mode' when Orgwise loads.
+Set this to nil before loading Orgwise to opt out of automatic
+save-time indexing.  `orgwise-auto-index-mode' can still be
+toggled interactively at any time."
+  :type 'boolean
+  :group 'orgwise)
+
 (defcustom orgwise-color-aliases
   '(("pink" . "purple")
     ("magenta" . "purple")
