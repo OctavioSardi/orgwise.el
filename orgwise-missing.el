@@ -209,7 +209,7 @@ via `orgwise-similarity'."
   :group 'orgwise
   (setq-local revert-buffer-function
               (lambda (&rest _)
-                (orgwise--ensure)
+                (orgwise--maybe-sync-before-open)
                 (orgwise-missing--render)))
   (orgwise--enter-evil-normal-state))
 
@@ -228,7 +228,7 @@ via `orgwise-similarity'."
 (defun orgwise-missing ()
   "Open the missing highlights triage buffer."
   (interactive)
-  (orgwise--ensure)
+  (orgwise--maybe-sync-before-open)
   (with-current-buffer (get-buffer-create "*orgwise-missing*")
     (orgwise-missing-mode)
     (orgwise-missing--render)

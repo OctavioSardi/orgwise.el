@@ -31,12 +31,14 @@
           (orgwise-kindle-note-color "blue")
           (orgwise-host-id "test-host")
           (orgwise-now-function nil)
-          (org-directory org-dir))
+          (org-directory org-dir)
+          (was-auto-index orgwise-auto-index-mode))
      (make-directory org-dir t)
      (unwind-protect
          (progn
            (orgwise--reset-state)
            ,@body)
+       (orgwise-auto-index-mode (if was-auto-index 1 -1))
        (orgwise--reset-state)
        (delete-directory root t))))
 
@@ -4012,6 +4014,281 @@
       ;; Tuning the sticky HOTD's colour to `never' invalidates the sticky pick.
       (orgwise-tune 'color "aqua" 'never)
       (should-not (orgwise-hotd "2026-12-08")))))
+
+(ert-deftest orgwise-local-write-after-remote-journal-never-poisons-cache ()
+  "Remote journals arriving mid-session are never poisoned by local saves or writes."
+  (orgwise-with-temp-home
+    (let ((orgwise-host-id "host-a")
+          (orgwise-now-function (lambda () (encode-time 0 0 12 1 12 2026 t))))
+      (orgwise-test-write
+       "notes.org"
+       (concat "#+title: Sync Notes\n\n"
+               "[[hl:yellow][Highlight Alpha]]\n\n"
+               "[[hl:green][Highlight Beta]]\n"))
+      (orgwise-index)
+      (let* ((id-a (plist-get (orgwise-test-find "Highlight Alpha") :id))
+             (id-b (plist-get (orgwise-test-find "Highlight Beta") :id))
+             (events-dir (orgwise-events-directory)))
+        (make-directory events-dir t)
+        ;; Part 1: host-b journal lands on disk while host-a is running,
+        ;; then host-a saves its cache via orgwise-set-note (no journal replay yet).
+        (let ((host-b-file (orgwise-host-journal-file "host-b"))
+              (coding-system-for-write 'utf-8-unix))
+          (write-region
+           (concat
+            (prin1-to-string
+             (list :id "host-b:1" :type 'tag-add :ts "2026-12-01T13:00:00.000Z"
+                   :host "host-b" :seq 1 :hid id-b :tag "from-host-b"))
+            "\n"
+            (prin1-to-string
+             (list :id "host-b:2" :type 'mute :ts "2026-12-01T13:00:01.000Z"
+                   :host "host-b" :seq 2 :hid id-b))
+            "\n")
+           nil host-b-file nil 'silent))
+        (orgwise-set-note id-a "local note while remote waits")
+        ;; Simulate Emacs restart: cache must NOT have poisoned host-b's fingerprint.
+        (orgwise--reset-state)
+        (let ((beta (orgwise-test-find "Highlight Beta")))
+          (should (plist-get beta :muted))
+          (should (member "from-host-b" (plist-get beta :review-tags))))
+        ;; Part 2: host-c journal lands mid-session, then host-a writes a local
+        ;; Journal Event; remote events must replay BEFORE the local write.
+        (let ((host-c-file (orgwise-host-journal-file "host-c"))
+              (coding-system-for-write 'utf-8-unix))
+          (write-region
+           (concat
+            (prin1-to-string
+             (list :id "host-c:1" :type 'tag-add :ts "2026-12-02T10:00:00.000Z"
+                   :host "host-c" :seq 1 :hid id-a :tag "from-host-c"))
+            "\n"
+            (prin1-to-string
+             (list :id "host-c:2" :type 'grade :ts "2026-12-02T10:00:01.000Z"
+                   :host "host-c" :seq 2 :hid id-a :grade 'good :date "2026-12-02"))
+            "\n")
+           nil host-c-file nil 'silent))
+        (let ((orgwise-now-function (lambda () (encode-time 0 0 12 3 12 2026 t))))
+          (orgwise-add-tag id-a "from-host-a"))
+        ;; Visible immediately in the live session:
+        (let ((alpha-live (orgwise-test-find "Highlight Alpha")))
+          (should (member "from-host-c" (plist-get alpha-live :review-tags)))
+          (should (member "from-host-a" (plist-get alpha-live :review-tags)))
+          (should (= (plist-get alpha-live :repetitions) 1)))
+        ;; Still intact after a full state reset (simulated Emacs restart):
+        (orgwise--reset-state)
+        (let ((alpha-reloaded (orgwise-test-find "Highlight Alpha")))
+          (should (member "from-host-c" (plist-get alpha-reloaded :review-tags)))
+          (should (member "from-host-a" (plist-get alpha-reloaded :review-tags)))
+          (should (= (plist-get alpha-reloaded :repetitions) 1)))))))
+
+(ert-deftest orgwise-live-remote-journal-sync-before-views-and-sweeps ()
+  "Newly arrived remote journals replay live before sweeps and every view."
+  (orgwise-with-temp-home
+    (let ((orgwise-host-id "host-a")
+          (orgwise-now-function (lambda () (encode-time 0 0 12 6 12 2026 t)))
+          (remote-seq 0))
+      (cl-labels
+          ((append-remote (type &rest payload)
+             (setq remote-seq (1+ remote-seq))
+             (let* ((events-dir (orgwise-events-directory))
+                    (file (orgwise-host-journal-file "host-remote"))
+                    (ev (append (list :id (format "host-remote:%d" remote-seq)
+                                      :type type
+                                      :ts (format "2026-12-06T12:%02d:%02d.000Z"
+                                                  (/ remote-seq 60)
+                                                  (mod remote-seq 60))
+                                      :host "host-remote"
+                                      :seq remote-seq)
+                                payload))
+                    (coding-system-for-write 'utf-8-unix))
+               (make-directory events-dir t)
+               (write-region (concat (prin1-to-string ev) "\n") nil file t 'silent))))
+        (let ((file (orgwise-test-write
+                     "live.org"
+                     (concat "#+title: Live Book\n\n"
+                             "[[hl:yellow][Card One]]\n\n"
+                             "[[hl:green][Card Two]]\n\n"
+                             "[[hl:blue][Card Three]]\n\n"
+                             "[[hl:aqua][Card Four Missing]]\n"))))
+          (orgwise-index)
+          ;; Make Card Four missing.
+          (let ((coding-system-for-write 'utf-8-unix))
+            (write-region (concat "#+title: Live Book\n\n"
+                                  "[[hl:yellow][Card One]]\n\n"
+                                  "[[hl:green][Card Two]]\n\n"
+                                  "[[hl:blue][Card Three]]\n")
+                          nil file nil 'silent))
+          (orgwise-index)
+          (let* ((hl1 (orgwise-test-find "Card One"))
+                 (hl2 (orgwise-test-find "Card Two"))
+                 (hl3 (orgwise-test-find "Card Three"))
+                 (hl4 (orgwise-test-find "Card Four Missing"))
+                 (id1 (plist-get hl1 :id))
+                 (id2 (plist-get hl2 :id))
+                 (id3 (plist-get hl3 :id))
+                 (id4 (plist-get hl4 :id))
+                 (skey (plist-get hl1 :source-key)))
+            (unwind-protect
+                (progn
+                  ;; 1. Freshness sweep picks up remote tag-add without Org edits.
+                  (append-remote 'tag-add :hid id1 :tag "via-sweep")
+                  (orgwise-sync-freshness)
+                  (should (member "via-sweep"
+                                  (plist-get (orgwise-test-find "Card One") :review-tags)))
+                  ;; 2. orgwise-review replays remote mute live.
+                  (append-remote 'mute :hid id1)
+                  (orgwise-review)
+                  (should (plist-get (orgwise-test-find "Card One") :muted))
+                  ;; 3. orgwise-digest replays remote grade live.
+                  (append-remote 'grade :hid id2 :grade 'good :date "2026-12-06")
+                  (orgwise-digest)
+                  (should (= (plist-get (orgwise-test-find "Card Two") :repetitions) 1))
+                  ;; 4. orgwise-browse replays remote tag live.
+                  (append-remote 'tag-add :hid id3 :tag "via-browse")
+                  (orgwise-browse)
+                  (with-current-buffer "*orgwise-browse*"
+                    (should (string-match-p "via-browse" (buffer-string))))
+                  ;; 5. orgwise-sources and orgwise-source-view replay remote tuning live.
+                  (append-remote 'tune :scope 'source :target skey :level 'less)
+                  (orgwise-sources)
+                  (should (eq (orgwise-tuning-level 'source skey) 'less))
+                  (append-remote 'tune :scope 'source :target skey :level 'more)
+                  (orgwise-source-view skey)
+                  (should (eq (orgwise-tuning-level 'source skey) 'more))
+                  ;; 6. orgwise-missing replays remote prune live.
+                  (append-remote 'prune :hid id4)
+                  (orgwise-missing)
+                  (with-current-buffer "*orgwise-missing*"
+                    (should (string-match-p "No missing highlights" (buffer-string))))
+                  ;; 7. orgwise-stats replays remote mute live.
+                  (append-remote 'mute :hid id2)
+                  (orgwise-stats)
+                  (with-current-buffer "*orgwise-stats*"
+                    (should (string-match-p "1 active, 2 muted" (buffer-string))))
+                  ;; 8. orgwise-search replays remote tag live.
+                  (append-remote 'tag-add :hid id3 :tag "via-search")
+                  (cl-letf (((symbol-function 'completing-read)
+                             (lambda (_prompt collection &rest _)
+                               (caar collection)))
+                            ((symbol-function 'orgwise-open) #'ignore))
+                    (orgwise-search))
+                  (should (member "via-search"
+                                  (plist-get (orgwise-test-find "Card Three") :review-tags)))
+                  ;; 9. orgwise-hotd replays remote tune-never live (even with sync-before-open nil).
+                  (append-remote 'tune :scope 'source :target skey :level 'never)
+                  (let ((orgwise-sync-before-open nil))
+                    (should-not (orgwise-hotd "2026-12-06")))
+                  ;; 10. Remote relink + post-relink tag forwards live during sweep.
+                  (append-remote 'tune :scope 'source :target skey :level 'normal)
+                  (append-remote 'relink :from id4 :to id3)
+                  (append-remote 'tag-add :hid id4 :tag "forwarded-live")
+                  (orgwise-sync-freshness)
+                  (should (member "forwarded-live"
+                                  (plist-get (orgwise-test-find "Card Three") :review-tags))))
+              (dolist (buf (buffer-list))
+                (when (string-prefix-p "*orgwise-" (buffer-name buf))
+                  (kill-buffer buf))))))))))
+
+(ert-deftest orgwise-auto-index-enabled-by-default-with-opt-out-and-toggle ()
+  "Auto-indexing is enabled by default on load, honors pre-load opt-out, and toggles."
+  (let ((emacs (expand-file-name invocation-name invocation-directory)))
+    ;; Default load enables orgwise-auto-index-mode.
+    (let ((status
+           (call-process
+            emacs nil nil nil
+            "-Q" "--batch" "-L" orgwise-test-root
+            "--eval"
+            (prin1-to-string
+             '(progn
+                (require 'orgwise)
+                (unless (and orgwise-auto-index
+                             orgwise-auto-index-mode
+                             (memq #'orgwise--after-save after-save-hook))
+                  (error "Expected orgwise-auto-index-mode enabled by default"))
+                (orgwise-auto-index-mode -1)
+                (when (or orgwise-auto-index-mode
+                          (memq #'orgwise--after-save after-save-hook))
+                  (error "Expected orgwise-auto-index-mode to disable on toggle"))
+                (orgwise-auto-index-mode 1)
+                (unless (and orgwise-auto-index-mode
+                             (memq #'orgwise--after-save after-save-hook))
+                  (error "Expected orgwise-auto-index-mode to re-enable on toggle")))))))
+      (should (= status 0)))
+    ;; Setting orgwise-auto-index to nil before loading opts out cleanly.
+    (let ((status
+           (call-process
+            emacs nil nil nil
+            "-Q" "--batch" "-L" orgwise-test-root
+            "--eval"
+            (prin1-to-string
+             '(progn
+                (setq orgwise-auto-index nil)
+                (require 'orgwise)
+                (when (or orgwise-auto-index
+                          orgwise-auto-index-mode
+                          (memq #'orgwise--after-save after-save-hook))
+                  (error "Expected orgwise-auto-index nil to prevent auto-enabling"))
+                ;; Still interactively toggleable even after opting out.
+                (orgwise-auto-index-mode 1)
+                (unless (and orgwise-auto-index-mode
+                             (memq #'orgwise--after-save after-save-hook))
+                  (error "Expected orgwise-auto-index-mode to remain toggleable")))))))
+      (should (= status 0)))))
+
+(ert-deftest orgwise-set-note-and-color-with-auto-index-preserve-positions-and-hash ()
+  "Editing note or colour in an open Org buffer with auto-index preserves positions and hash."
+  (orgwise-with-temp-home
+    (let* ((file (orgwise-test-write
+                  "race.org"
+                  (concat "#+title: Race Test\n\n"
+                          "[[hl:yellow][First highlight]]\n"
+                          "[[hl:aqua][Second highlight]]\n")))
+           (orgwise-save-notes t))
+      (orgwise-index)
+      (orgwise-auto-index-mode 1)
+      (let* ((id1 (plist-get (orgwise-test-find "First highlight") :id))
+             (buf (find-file-noselect file)))
+        (unwind-protect
+            (progn
+              ;; Shift positions in the open buffer before calling orgwise-set-note.
+              (with-current-buffer buf
+                (goto-char (point-min))
+                (forward-line 2)
+                (insert "Preamble line one\nPreamble line two\n"))
+              (let ((updated (orgwise-set-note id1 "note line one\nnote line two")))
+                (should (equal (plist-get updated :note) "note line one\nnote line two"))
+                ;; Verify stored position and line match the actual saved buffer, not pre-edit values.
+                (with-current-buffer buf
+                  (goto-char (point-min))
+                  (should (search-forward "[[hl:yellow][First highlight]]" nil t))
+                  (let ((actual-pos (match-beginning 0))
+                        (actual-line (line-number-at-pos (match-beginning 0))))
+                    (should (= (plist-get updated :position) actual-pos))
+                    (should (= (plist-get updated :line) actual-line)))
+                  (should (search-forward "[[hl:aqua][Second highlight]]" nil t))
+                  (let ((hl2 (orgwise-test-find "Second highlight"))
+                        (actual-pos2 (match-beginning 0))
+                        (actual-line2 (line-number-at-pos (match-beginning 0))))
+                    (should (= (plist-get hl2 :position) actual-pos2))
+                    (should (= (plist-get hl2 :line) actual-line2))))
+                ;; File hash in cache must still be fresh (incremental index parses 0 files).
+                (should (= (plist-get (orgwise-index) :parsed) 0)))
+              ;; Now shift again and call orgwise-set-color.
+              (with-current-buffer buf
+                (goto-char (point-min))
+                (forward-line 2)
+                (insert "Another preamble line\n"))
+              (let ((recolored (orgwise-set-color id1 "purple")))
+                (should (equal (plist-get recolored :color) "purple"))
+                (with-current-buffer buf
+                  (goto-char (point-min))
+                  (should (search-forward "[[hl:purple][First highlight]]" nil t))
+                  (let ((actual-pos (match-beginning 0))
+                        (actual-line (line-number-at-pos (match-beginning 0))))
+                    (should (= (plist-get recolored :position) actual-pos))
+                    (should (= (plist-get recolored :line) actual-line))))
+                (should (= (plist-get (orgwise-index) :parsed) 0))))
+          (when (buffer-live-p buf)
+            (kill-buffer buf)))))))
 
 (provide 'orgwise-tests)
 ;;; orgwise-tests.el ends here

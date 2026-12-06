@@ -29,6 +29,8 @@
 (defvar orgwise-exclude-regexps)
 (defvar orgwise-inject-ids)
 (defvar orgwise-sync-before-open)
+(defvar orgwise-auto-index)
+(defvar orgwise-save-notes)
 (defvar orgwise-version)
 (defvar orgwise-tuning-multipliers)
 (defvar orgwise-tuning-clamp)
@@ -65,6 +67,15 @@
 
 (defvar orgwise--host-seqs (make-hash-table :test #'equal)
   "Hash table of host id to highest sequence number seen.")
+
+(defvar orgwise--loaded-journal-fingerprint nil
+  "Fingerprint of `events/*.eld' files actually loaded or replayed in memory.")
+
+(defvar orgwise--in-journal-sync nil
+  "Non-nil while replaying or rebuilding journals to prevent re-entrant sync.")
+
+(defvar orgwise--inhibit-auto-index nil
+  "Non-nil to suppress `orgwise--after-save' during internal file edits.")
 
 (defvar orgwise--loaded nil
   "Non-nil once the store has been read or found missing.")
@@ -173,6 +184,7 @@ Noon is used so a daylight-saving shift cannot change the date."
   (setq orgwise--highlights (make-hash-table :test #'equal)
         orgwise--files (make-hash-table :test #'equal)
         orgwise--host-seqs (make-hash-table :test #'equal)
+        orgwise--loaded-journal-fingerprint nil
         orgwise--loaded nil)
   (orgwise--reset-projected-state))
 
@@ -737,7 +749,7 @@ Return the per-file stats plist."
 
 (defun orgwise--after-save ()
   "Incrementally re-index the saved buffer when it is a watched Org file."
-  (when buffer-file-name
+  (when (and buffer-file-name (not orgwise--inhibit-auto-index))
     (condition-case err
         (orgwise-index-file buffer-file-name)
       (error
@@ -752,6 +764,9 @@ Return the per-file stats plist."
   (if orgwise-auto-index-mode
       (add-hook 'after-save-hook #'orgwise--after-save)
     (remove-hook 'after-save-hook #'orgwise--after-save)))
+
+(when orgwise-auto-index
+  (orgwise-auto-index-mode 1))
 
 (defun orgwise--file-stat-fresh-p (file)
   "Return non-nil when FILE's mtime and size match the cached metadata."
@@ -770,32 +785,47 @@ Return the per-file stats plist."
 ;;;###autoload
 (defun orgwise-sync-freshness ()
   "Sweep watched Org files by mtime and size, re-indexing only changes.
-Files whose modification time and byte size match cached metadata
-are skipped without reading or hashing.  Highlights from removed
-files are marked missing.  Return a plist with counts :files,
-:highlights, :new, :updated, :missing and :parsed."
+Also detects newly arrived or updated per-host journal files and
+replays them automatically.  Files whose modification time and byte
+size match cached metadata are skipped without reading or hashing.
+Highlights from removed files are marked missing.  Return a plist
+with counts :files, :highlights, :new, :updated, :missing and
+:parsed."
   (interactive)
   (orgwise--ensure)
-  (let* ((files (orgwise--collect-files))
+  (let* ((journal-changed
+          (not (equal (orgwise--journal-fingerprint)
+                      orgwise--loaded-journal-fingerprint)))
+         (files (orgwise--collect-files))
          (before-file-count (hash-table-count orgwise--files))
          (new 0)
          (updated 0)
          (missing 0)
          (parsed 0))
-    (dolist (file files)
-      (unless (orgwise--file-stat-fresh-p file)
-        (condition-case err
-            (let ((stats (orgwise--index-file file nil)))
-              (setq new (+ new (or (plist-get stats :new) 0))
-                    updated (+ updated (or (plist-get stats :updated) 0))
-                    missing (+ missing (or (plist-get stats :missing) 0)))
-              (unless (plist-get stats :unchanged)
-                (setq parsed (1+ parsed))))
-          (error
-           (message "Orgwise: skipped %s (%s)" file (error-message-string err))))))
+    (when journal-changed
+      (orgwise--preload-aliases))
+    (let ((orgwise--in-journal-sync (or orgwise--in-journal-sync journal-changed)))
+      (dolist (file files)
+        (unless (orgwise--file-stat-fresh-p file)
+          (condition-case err
+              (let ((stats (orgwise--index-file file nil)))
+                (setq new (+ new (or (plist-get stats :new) 0))
+                      updated (+ updated (or (plist-get stats :updated) 0))
+                      missing (+ missing (or (plist-get stats :missing) 0)))
+                (unless (plist-get stats :unchanged)
+                  (setq parsed (1+ parsed))))
+            (error
+             (message "Orgwise: skipped %s (%s)" file (error-message-string err)))))))
     (let ((dropped-missing (orgwise--drop-absent-files files)))
       (setq missing (+ missing dropped-missing))
-      (when (or (> parsed 0)
+      (when (or journal-changed
+                (not (equal (orgwise--journal-fingerprint)
+                            orgwise--loaded-journal-fingerprint)))
+        (let ((orgwise--in-journal-sync t))
+          (orgwise--replay-journal))
+        (setq journal-changed t))
+      (when (or journal-changed
+                (> parsed 0)
                 (> missing 0)
                 (/= (hash-table-count orgwise--files) before-file-count))
         (orgwise--save)))
@@ -807,10 +837,11 @@ files are marked missing.  Return a plist with counts :files,
           :parsed parsed)))
 
 (defun orgwise--maybe-sync-before-open ()
-  "Run `orgwise-sync-freshness' when `orgwise-sync-before-open' is non-nil."
+  "Sync journals and, when `orgwise-sync-before-open' is non-nil, Org files."
   (if (and (boundp 'orgwise-sync-before-open) orgwise-sync-before-open)
       (orgwise-sync-freshness)
-    (orgwise--ensure)))
+    (orgwise--ensure)
+    (orgwise--sync-journal)))
 
 ;;;###autoload
 (defun orgwise-index (&optional full)
@@ -1077,6 +1108,7 @@ ALIST maps completion candidate strings to highlight ids."
 Uses Consult when `consult--read' is available, otherwise
 `completing-read'."
   (interactive)
+  (orgwise--maybe-sync-before-open)
   (orgwise-open (orgwise--read-id)))
 
 (defun orgwise--search-highlight (text)
@@ -1158,7 +1190,6 @@ NOTE nil or empty removes the note.  Validates NOTE via
   "Call FN in a writable buffer of FILE and save when the text changes.
 A buffer already visiting FILE is edited in place and saved when
 `orgwise-save-notes' is non-nil."
-  (defvar orgwise-save-notes)
   (let ((visiting (find-buffer-visiting file)))
     (if visiting
         (with-current-buffer visiting
@@ -1192,18 +1223,23 @@ return the updated plist.  Returns the updated public highlight plist."
     (let ((file (plist-get hl :file)))
       (unless (and file (file-exists-p file))
         (user-error "Source file is missing: %s" file))
-      (orgwise--edit-file
-       file
-       (lambda ()
-         (let ((found (orgwise--locate-highlight hl)))
-           (unless found
-             (user-error "Could not find the highlight text in %s" file))
-           (funcall edit-fn found))))
-      (puthash id (funcall update-fn (copy-sequence hl)) orgwise--highlights)
-      (let ((cached (gethash file orgwise--files)))
-        (when cached
-          (setq cached (plist-put cached :hash nil))
-          (puthash file cached orgwise--files)))
+      (let ((visiting (find-buffer-visiting file))
+            (orgwise--inhibit-auto-index t))
+        (orgwise--edit-file
+         file
+         (lambda ()
+           (let ((found (orgwise--locate-highlight hl)))
+             (unless found
+               (user-error "Could not find the highlight text in %s" file))
+             (funcall edit-fn found))))
+        (if (and visiting (not orgwise-save-notes))
+            (progn
+              (puthash id (funcall update-fn (copy-sequence hl)) orgwise--highlights)
+              (let ((cached (gethash file orgwise--files)))
+                (when cached
+                  (setq cached (plist-put cached :hash nil))
+                  (puthash file cached orgwise--files))))
+          (orgwise--index-file file t)))
       (orgwise--save)
       (orgwise--public id))))
 
@@ -1219,14 +1255,28 @@ updated public plist.  The highlight id does not change."
      (lambda (found) (orgwise--replace-note found clean))
      (lambda (copy) (plist-put copy :note clean)))))
 
-(defun orgwise--journal-fingerprint ()
-  "Return a deterministic fingerprint of all files in `events/'."
-  (mapcar (lambda (file)
-            (let ((attrs (file-attributes file)))
-              (list (file-name-nondirectory file)
-                    (and attrs (file-attribute-size attrs))
-                    (and attrs (float-time (file-attribute-modification-time attrs))))))
-          (orgwise--journal-files)))
+(defun orgwise--journal-file-fingerprint (file)
+  "Return the fingerprint tuple (BASENAME SIZE MTIME) for journal FILE."
+  (let ((attrs (file-attributes file)))
+    (list (file-name-nondirectory file)
+          (and attrs (file-attribute-size attrs))
+          (and attrs (float-time (file-attribute-modification-time attrs))))))
+
+(defun orgwise--journal-fingerprint (&optional files)
+  "Return a deterministic fingerprint of journal FILES in `events/'.
+When FILES is nil, uses `orgwise--journal-files'."
+  (mapcar #'orgwise--journal-file-fingerprint
+          (or files (orgwise--journal-files))))
+
+(defun orgwise--record-journal-file-fingerprint (file)
+  "Update only FILE's entry in `orgwise--loaded-journal-fingerprint'."
+  (let* ((entry (orgwise--journal-file-fingerprint file))
+         (name (car entry))
+         (rest (cl-remove name orgwise--loaded-journal-fingerprint
+                          :key #'car :test #'equal)))
+    (setq orgwise--loaded-journal-fingerprint
+          (sort (cons entry rest)
+                (lambda (a b) (string-lessp (car a) (car b)))))))
 
 (defun orgwise--hash-to-alist (table)
   "Return hash TABLE as an alist."
@@ -1244,7 +1294,7 @@ updated public plist.  The highlight id does not change."
     (list :version orgwise--cache-version
           :package orgwise-version
           :saved (orgwise--timestamp)
-          :journal-fingerprint (orgwise--journal-fingerprint)
+          :journal-fingerprint orgwise--loaded-journal-fingerprint
           :files (sort files (lambda (a b)
                                (string-lessp (plist-get a :file)
                                              (plist-get b :file))))
@@ -1281,7 +1331,8 @@ updated public plist.  The highlight id does not change."
   "Replace the in-memory store with DATA, a plist read from disk."
   (orgwise--reset-state)
   (setq orgwise--reviewed-days (plist-get data :reviewed-days)
-        orgwise--hotd (plist-get data :hotd))
+        orgwise--hotd (plist-get data :hotd)
+        orgwise--loaded-journal-fingerprint (plist-get data :journal-fingerprint))
   (dolist (info (plist-get data :files))
     (when (plist-get info :file)
       (puthash (plist-get info :file) info orgwise--files)))
@@ -1368,14 +1419,15 @@ aside and rebuilt from events."
             ;; edited highlights resolve immediately to their canonical IDs,
             ;; and rebuild highlights before replaying grade events so
             ;; Frequency Tuning multipliers resolve accurately.
-            (orgwise--preload-aliases)
-            (setq orgwise--loaded t)
-            (dolist (file (orgwise--collect-files))
-              (condition-case err
-                  (orgwise--index-file file t)
-                (error
-                 (message "Orgwise: skipped %s (%s)"
-                          file (error-message-string err))))))
+            (let ((orgwise--in-journal-sync t))
+              (orgwise--preload-aliases)
+              (setq orgwise--loaded t)
+              (dolist (file (orgwise--collect-files))
+                (condition-case err
+                    (orgwise--index-file file t)
+                  (error
+                   (message "Orgwise: skipped %s (%s)"
+                            file (error-message-string err)))))))
           (orgwise--replay-journal)
           (orgwise--save)))))))
 
@@ -1432,11 +1484,12 @@ Ordering is deterministic by (timestamp, host, seq)."
           (< (or (plist-get a :seq) 0)
              (or (plist-get b :seq) 0)))))))
 
-(defun orgwise--read-all-events ()
-  "Read and sort all Journal Events across all host files."
+(defun orgwise--read-all-events (&optional files)
+  "Read and sort all Journal Events across host FILES.
+When FILES is nil, uses `orgwise--journal-files'."
   (let (all)
     (clrhash orgwise--host-seqs)
-    (dolist (file (orgwise--journal-files))
+    (dolist (file (or files (orgwise--journal-files)))
       (dolist (ev (orgwise--read-journal-file file))
         (let ((host (plist-get ev :host))
               (seq (plist-get ev :seq)))
@@ -1590,7 +1643,9 @@ Ordering is deterministic by (timestamp, host, seq)."
 
 (defun orgwise--replay-journal ()
   "Replay all per-host Journal Events into in-memory projected state."
-  (let* ((events (orgwise--read-all-events))
+  (let* ((files (orgwise--journal-files))
+         (fp (orgwise--journal-fingerprint files))
+         (events (orgwise--read-all-events files))
          (undone (orgwise--resolve-undone-ids events)))
     (orgwise--reset-projected-state)
     (dolist (ev events)
@@ -1611,7 +1666,22 @@ Ordering is deterministic by (timestamp, host, seq)."
                  (puthash id (orgwise--new-review
                               (or (plist-get hl :first-seen) (orgwise-today)))
                           orgwise--reviews)))
-             orgwise--highlights)))
+             orgwise--highlights)
+    (setq orgwise--loaded-journal-fingerprint fp)))
+
+(defun orgwise--sync-journal (&optional no-save)
+  "Replay per-host journals when `events/' changed since the last replay.
+Saves the local cache after a replay unless NO-SAVE is non-nil.
+Return non-nil when a replay was performed."
+  (orgwise--ensure)
+  (unless orgwise--in-journal-sync
+    (let ((fp (orgwise--journal-fingerprint)))
+      (unless (equal fp orgwise--loaded-journal-fingerprint)
+        (let ((orgwise--in-journal-sync t))
+          (orgwise--replay-journal)
+          (unless no-save
+            (orgwise--save)))
+        t))))
 
 (defun orgwise--next-seq (host)
   "Return the next sequence number for HOST."
@@ -1632,8 +1702,12 @@ Ordering is deterministic by (timestamp, host, seq)."
 
 (defun orgwise--journal-append-raw (type payload &optional no-save)
   "Append a Journal Event of TYPE with PAYLOAD plist to this host's log.
-Updates projected state and saves the local cache unless NO-SAVE is
-non-nil.  Return the event plist."
+Replays any newly arrived remote journals first so remote events are
+never skipped or poisoned in the cache fingerprint.  Updates projected
+state and saves the local cache unless NO-SAVE is non-nil.  Return the
+event plist."
+  (unless orgwise--in-journal-sync
+    (orgwise--sync-journal t))
   (let* ((host (orgwise--host-id))
          (seq (orgwise--next-seq host))
          (event (append (list :id (format "%s:%d" host seq)
@@ -1653,7 +1727,8 @@ non-nil.  Return the event plist."
     (setq orgwise--last-event-id (plist-get event :id))
     (if (eq type 'undo)
         (orgwise--replay-journal)
-      (orgwise--apply-event event))
+      (orgwise--apply-event event)
+      (orgwise--record-journal-file-fingerprint file))
     (unless no-save
       (orgwise--save))
     event))

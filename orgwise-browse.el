@@ -687,7 +687,7 @@ KEYFN returns a string or a list of strings."
   :group 'orgwise
   (setq-local revert-buffer-function
               (lambda (&rest _)
-                (orgwise--ensure)
+                (orgwise--maybe-sync-before-open)
                 (orgwise-stats--render)))
   (orgwise--enter-evil-normal-state))
 
@@ -701,7 +701,7 @@ KEYFN returns a string or a list of strings."
 (defun orgwise-stats ()
   "Show totals, colours, tags, sources, months, streak and due counts."
   (interactive)
-  (orgwise--ensure)
+  (orgwise--maybe-sync-before-open)
   (with-current-buffer (get-buffer-create "*orgwise-stats*")
     (orgwise-stats-mode)
     (orgwise-stats--render)
