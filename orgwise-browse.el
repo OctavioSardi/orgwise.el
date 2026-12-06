@@ -128,7 +128,7 @@ reviews marked, \\[orgwise-browse-digest-marked] digests marked.
 \\[orgwise-browse-filter-text], \\[orgwise-browse-filter-color],
 \\[orgwise-browse-filter-source] and \\[orgwise-browse-filter-tag]
 filter the list.  \\[orgwise-browse-clear-filters] clears filters.
-\\[tabulated-list-revert] reloads the list."
+\\[revert-buffer] reloads the list."
   :group 'orgwise
   (setq tabulated-list-format
         [("*" 1 t)
@@ -142,6 +142,10 @@ filter the list.  \\[orgwise-browse-clear-filters] clears filters.
   (setq tabulated-list-padding 1)
   (setq orgwise-browse--marked (make-hash-table :test #'equal))
   (setq orgwise-browse--preview-enabled orgwise-browse-preview)
+  (setq-local revert-buffer-function
+              (lambda (&rest _)
+                (orgwise--maybe-sync-before-open)
+                (orgwise-browse--refresh)))
   (add-hook 'post-command-hook #'orgwise-browse--update-preview nil t)
   (add-hook 'kill-buffer-hook #'orgwise-browse--close-preview nil t)
   (tabulated-list-init-header)
@@ -341,7 +345,6 @@ When FORCE is non-nil, re-render even if the highlight id did not change."
                   (or (plist-get filters :text) "*")
                   (if (plist-get filters :muted) "yes" "no")
                   (if (> marked 0) (format "  marked:%d" marked) ""))))
-  (tabulated-list-revert)
   (tabulated-list-print t)
   (orgwise-browse--update-preview t))
 
@@ -462,7 +465,7 @@ When FORCE is non-nil, re-render even if the highlight id did not change."
          (let ((text (or (plist-get hl :text) ""))
                (note (plist-get hl :note))
                (src (or (plist-get hl :source-title) "")))
-           (concat "> " text "\n"
+           (concat (orgwise--markdown-blockquote text) "\n"
                    (when (and note (not (string-empty-p note)))
                      (format "\nNote: %s\n" note))
                    (unless (string-empty-p src)

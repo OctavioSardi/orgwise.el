@@ -80,12 +80,12 @@ via `orgwise-similarity'."
 
 (defun orgwise-missing--schedule-summary (hl)
   "Return a human-readable schedule summary string for highlight HL."
-  (format "due %s  interval %dd  reps %d  ease %.2f%s"
-          (or (plist-get hl :due) "—")
-          (or (plist-get hl :interval) 0)
-          (or (plist-get hl :repetitions) 0)
-          (or (plist-get hl :ease) 2.5)
-          (if (plist-get hl :muted) "  [muted]" "")))
+  (let ((interval (or (plist-get hl :interval) 0)))
+    (format "due %s  interval %s  reps %d%s"
+            (or (plist-get hl :due) "—")
+            (orgwise--format-interval interval)
+            (or (plist-get hl :repetitions) 0)
+            (if (plist-get hl :muted) "  [muted]" ""))))
 
 (defun orgwise-missing--candidate-label (hl missing-file)
   "Format candidate highlight HL for completion, noting MISSING-FILE match."
@@ -125,8 +125,12 @@ via `orgwise-similarity'."
               (note (plist-get hl :note))
               (source (or (plist-get hl :source-title) "—"))
               (file (or (plist-get hl :file) "—"))
-              (heading (or (plist-get hl :heading) "—")))
-          (insert (propertize (format " %s " (upcase color))
+              (heading (let ((h (plist-get hl :heading)))
+                         (cond
+                          ((consp h) (string-join h " / "))
+                          ((and (stringp h) (not (string-empty-p h))) h)
+                          (t "—")))))
+          (insert (propertize (format " %s " (orgwise-color-display-label color))
                               'face (orgwise-color-face color))
                   " " text "\n")
           (when (and note (not (string-empty-p note)))
@@ -139,7 +143,8 @@ via `orgwise-similarity'."
                               'face 'orgwise-meta))
           (put-text-property start (point) 'orgwise-missing-id id)
           (insert "\n"))))
-    (goto-char (point-min))))
+    (goto-char (or (next-single-property-change (point-min) 'orgwise-missing-id)
+                   (point-min)))))
 
 (defun orgwise-missing-relink-at-point ()
   "Re-link the missing highlight at point to an active highlight."
