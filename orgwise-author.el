@@ -67,20 +67,38 @@ another package (such as `org-reader') already registered `hl:'."
   "Prompt for a highlight colour or Colour Role with PROMPT and DEFAULT."
   (orgwise-read-color prompt default))
 
-(defun orgwise--hl-link-at-point (&optional pos)
-  "Return the `hl:' link plist at POS (default point), or nil.
-Matches when POS is anywhere inside the link or its trailing inline note."
-  (let ((pt (or pos (point)))
+(defun orgwise--find-hl-link (predicate)
+  "Return the first non-skippable `hl:' link plist matching PREDICATE, or nil.
+PREDICATE is called with each parsed link plist (including its
+`:beg' and `:note-end' bounds).  Links inside skippable Org blocks
+are ignored."
+  (let ((in-org (derived-mode-p 'org-mode))
         found)
     (save-excursion
-      (goto-char (point-min))
-      (while (and (not found) (re-search-forward orgwise-link-re nil t))
-        (let ((cand (orgwise--link-at-match)))
-          (when (and cand
-                     (<= (plist-get cand :beg) pt)
-                     (<= pt (plist-get cand :note-end)))
-            (setq found cand)))))
+      (save-match-data
+        (goto-char (point-min))
+        (while (and (not found) (re-search-forward orgwise-link-re nil t))
+          (let ((cand (orgwise--link-at-match)))
+            (cond
+             ((null cand)
+              (goto-char (1+ (match-beginning 0))))
+             ((funcall predicate cand)
+              (unless (and in-org
+                           (save-excursion
+                             (goto-char (plist-get cand :beg))
+                             (orgwise--in-skippable-block-p)))
+                (setq found cand))))))))
     found))
+
+(defun orgwise--hl-link-at-point (&optional pos)
+  "Return the `hl:' link plist at POS (default point), or nil.
+Matches when POS is anywhere inside the link or its trailing
+inline note.  Links inside skippable Org blocks are ignored."
+  (let ((pt (or pos (point))))
+    (orgwise--find-hl-link
+     (lambda (cand)
+       (and (<= (plist-get cand :beg) pt)
+            (<= pt (plist-get cand :note-end)))))))
 
 (defun orgwise--escape-highlight-body (text)
   "Return TEXT safe inside an `hl:' link description, preserving newlines."
@@ -97,6 +115,17 @@ Matches when POS is anywhere inside the link or its trailing inline note."
         (user-error "Could not locate highlight colour at point"))
       (replace-match col t t nil 1))))
 
+(defun orgwise--region-overlaps-highlight-p (beg end)
+  "Return non-nil when region BEG..END overlaps any `hl:' highlight.
+Overlap includes the highlight link and its trailing `[fn:: ...]'
+inline note.  Links inside skippable Org blocks are ignored."
+  (let ((lo (min beg end))
+        (hi (max beg end)))
+    (orgwise--find-hl-link
+     (lambda (cand)
+       (and (< lo (plist-get cand :note-end))
+            (> hi (plist-get cand :beg)))))))
+
 ;;; Native Org authoring commands
 
 ;;;###autoload
@@ -104,7 +133,9 @@ Matches when POS is anywhere inside the link or its trailing inline note."
   "Wrap the region from BEG to END in Org `hl:' highlight links.
 COLOR may be a canonical colour name or Colour Role; when called
 interactively, prompt for it.  Regions spanning blank lines are
-split so no highlight crosses a paragraph boundary."
+split so no highlight crosses a paragraph boundary.  Signals a
+`user-error' without modifying the buffer if BEG..END overlaps an
+existing highlight or its inline note."
   (interactive
    (progn
      (unless (use-region-p)
@@ -112,6 +143,8 @@ split so no highlight crosses a paragraph boundary."
      (list (region-beginning) (region-end) (orgwise--read-color))))
   (when (= beg end)
     (user-error "Region is empty"))
+  (when (orgwise--region-overlaps-highlight-p beg end)
+    (user-error "Region overlaps an existing highlight"))
   (let* ((col (orgwise-resolve-color (or color orgwise-default-color)))
          (raw (buffer-substring-no-properties beg end))
          (parts nil)
@@ -210,6 +243,11 @@ Press \\[orgwise-note-edit-commit] to validate and save, or
   (setq-local header-line-format
               "Orgwise Note — C-c C-c to save, C-c C-k to cancel (no blank lines or unbalanced brackets)"))
 
+(orgwise--install-evil-state-keys
+ 'orgwise-note-edit-mode 'insert orgwise-note-edit-mode-map
+ "ZZ" #'orgwise-note-edit-commit
+ "ZQ" #'orgwise-note-edit-cancel)
+
 (defun orgwise-note-edit--close ()
   "Close the popup note editor buffer and restore window configuration."
   (let ((buf (current-buffer))
@@ -258,6 +296,8 @@ the editor.  Return the popup buffer."
             orgwise-note-edit--after-save-fn after-save-fn
             orgwise-note-edit--window-config wcfg))
     (pop-to-buffer buf)
+    (goto-char (point-max))
+    (orgwise--enter-evil-insert-state)
     buf))
 
 ;;;###autoload

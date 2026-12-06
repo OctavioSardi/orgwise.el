@@ -125,6 +125,7 @@ Every highlight starts unacted; scrolling or closing never silently
 grades or advances any unacted highlight's Schedule."
   :group 'orgwise
   (setq-local revert-buffer-function #'orgwise-digest--refresh)
+  (setq-local orgwise-refresh-view-function #'orgwise-digest--render)
   (setq-local orgwise-highlight-at-point-function
               #'orgwise-digest--highlight-at-point)
   (orgwise--enter-evil-normal-state))
@@ -286,21 +287,30 @@ When TARGET-ID is non-nil, place point on that card's start."
 (defun orgwise-digest-prev-highlight ()
   "Move point to the previous highlight card in the digest."
   (interactive)
-  (let* ((cur (get-text-property (point) 'orgwise-digest-id))
-         (start (if cur
-                    (or (previous-single-property-change
-                         (point) 'orgwise-digest-id)
-                        (point-min))
-                  (point)))
-         (prev (previous-single-property-change start 'orgwise-digest-id)))
-    (while (and prev (> prev (point-min))
-                (not (get-text-property (1- prev) 'orgwise-digest-id)))
-      (setq prev (previous-single-property-change prev 'orgwise-digest-id)))
-    (if (and prev (> prev (point-min))
-             (get-text-property (1- prev) 'orgwise-digest-id))
-        (let ((card-start (previous-single-property-change
-                           (1- prev) 'orgwise-digest-id)))
-          (goto-char (or card-start (point-min))))
+  (let* ((pt (point))
+         (cur (get-text-property pt 'orgwise-digest-id))
+         (start
+          (cond
+           (cur
+            (if (and (> pt (point-min))
+                     (equal (get-text-property (1- pt) 'orgwise-digest-id) cur))
+                (or (previous-single-property-change pt 'orgwise-digest-id)
+                    (point-min))
+              pt))
+           ((and (> pt (point-min))
+                 (get-text-property (1- pt) 'orgwise-digest-id))
+            (or (previous-single-property-change pt 'orgwise-digest-id)
+                (point-min)))
+           (t pt)))
+         (pos start))
+    (while (and (> pos (point-min))
+                (not (get-text-property (1- pos) 'orgwise-digest-id)))
+      (setq pos (or (previous-single-property-change pos 'orgwise-digest-id)
+                    (point-min))))
+    (if (and (> pos (point-min))
+             (get-text-property (1- pos) 'orgwise-digest-id))
+        (goto-char (or (previous-single-property-change pos 'orgwise-digest-id)
+                       (point-min)))
       (message "Orgwise: first highlight"))))
 
 (defalias 'orgwise-digest-next-card #'orgwise-digest-next-highlight)
@@ -465,7 +475,8 @@ event ids to reverse, and TARGET-ID is the card to focus on undo."
       (orgwise-review--open-session remaining scope))))
 
 (defun orgwise-digest--refresh (&rest _ignore)
-  "Rebuild the digest buffer from the store."
+  "Sync journals and rebuild the digest buffer from the store."
+  (orgwise--maybe-sync-before-open)
   (orgwise-digest--render))
 
 (defun orgwise-digest--open-session (ids &optional scope)

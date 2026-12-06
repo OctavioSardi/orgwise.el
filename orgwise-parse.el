@@ -23,11 +23,7 @@
 (require 'cl-lib)
 (require 'org)
 (require 'subr-x)
-
-(defvar orgwise-color-aliases)
-(defvar orgwise-color-roles)
-(defvar orgwise-context-chars)
-(defvar orgwise-skip-archived)
+(require 'orgwise-core)
 
 (defconst orgwise-colors
   '("yellow" "orange" "green" "aqua" "blue" "purple" "red")
@@ -186,6 +182,12 @@ Downcase, drop Org emphasis characters, and collapse whitespace."
     (if (<= (length s) n) s
       (concat (substring s 0 (max 0 (- n 3))) "..."))))
 
+(defun orgwise--markdown-blockquote (text)
+  "Return TEXT formatted as a Markdown blockquote with `> ' on every line."
+  (mapconcat (lambda (line) (concat "> " line))
+             (split-string (or text "") "\n")
+             "\n"))
+
 (defun orgwise-format-highlight (color text &optional note)
   "Return an Org hl: link for COLOR, TEXT and optional NOTE.
 TEXT that would break the link (`]]' or a trailing `]') is adjusted.
@@ -325,11 +327,12 @@ properties are not headings and yield nil."
   (unless (org-before-first-heading-p)
     (mapcar #'orgwise-clean-heading (org-get-outline-path t))))
 
-(defun orgwise--local-tags ()
-  "Return tags set on the current heading, without file tags."
+(defun orgwise--heading-tags ()
+  "Return inherited heading tags at point, excluding file tags."
   (if (org-before-first-heading-p)
       nil
-    (mapcar #'substring-no-properties (org-get-tags nil t))))
+    (let ((org-file-tags nil))
+      (mapcar #'substring-no-properties (org-get-tags)))))
 
 (defun orgwise--heading-pos ()
   "Return the start of the heading containing point, or `point-min'."
@@ -374,10 +377,17 @@ FILE-META is the plist from `orgwise--file-meta'."
                     (orgwise--current-heading))))
     (list :title title :url source-url :id source-id :author author :site site)))
 
+(defun orgwise--strip-markup (text)
+  "Return TEXT with inline highlight links and notes stripped.
+Reduces `[[hl:COLOR][text]]' to `text' and removes `[fn:: ...]' inline
+notes while preserving paragraph breaks."
+  (let ((s (replace-regexp-in-string orgwise-link-re "\\2" (or text "") t)))
+    (setq s (replace-regexp-in-string (concat "[ \t]*" orgwise-note-re) "" s t))
+    (string-trim s)))
+
 (defun orgwise--plain-snippet (text)
   "Return TEXT with hl: links reduced to their description."
-  (let ((s (replace-regexp-in-string orgwise-link-re "\\2" (or text ""))))
-    (setq s (replace-regexp-in-string orgwise-note-re "" s))
+  (let ((s (orgwise--strip-markup text)))
     (setq s (replace-regexp-in-string "[ \t]*\n[ \t]*" " " s))
     (setq s (replace-regexp-in-string "[ \t]+" " " s))
     (string-trim s)))
@@ -498,7 +508,7 @@ skipped.  Archived subtrees are skipped when
                             hl
                             (list :heading-pos (orgwise--heading-pos)
                                   :heading (orgwise--outline)
-                                  :heading-tags (orgwise--local-tags)
+                                  :heading-tags (orgwise--heading-tags)
                                   :file-tags (plist-get meta :file-tags)
                                   :source-title (plist-get source :title)
                                   :source-url (plist-get source :url)

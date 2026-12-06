@@ -182,7 +182,7 @@ DATE defaults to `orgwise-today' when computing due counts."
     (define-key map (kbd "r") #'orgwise-sources-review)
     (define-key map (kbd "D") #'orgwise-sources-digest)
     (define-key map (kbd "e") #'orgwise-sources-export)
-    (define-key map (kbd "g") #'tabulated-list-revert)
+    (define-key map (kbd "g") #'revert-buffer)
     (define-key map (kbd "q") #'quit-window)
     map)
   "Keymap for `orgwise-sources-mode'.")
@@ -196,7 +196,7 @@ DATE defaults to `orgwise-today' when computing due counts."
 \\[orgwise-sources-review] starts a scoped Review,
 \\[orgwise-sources-digest] starts a scoped Digest,
 \\[orgwise-sources-export] exports a summary,
-\\[tabulated-list-revert] refreshes, \\[quit-window] quits."
+\\[revert-buffer] refreshes, \\[quit-window] quits."
   :group 'orgwise
   (setq tabulated-list-format
         [("Title" 42 t)
@@ -207,6 +207,10 @@ DATE defaults to `orgwise-today' when computing due counts."
   (setq tabulated-list-entries #'orgwise-sources--entries)
   (setq tabulated-list-sort-key '("Title" . nil))
   (setq tabulated-list-padding 1)
+  (setq-local revert-buffer-function
+              (lambda (&rest _)
+                (orgwise--maybe-sync-before-open)
+                (tabulated-list-revert)))
   (tabulated-list-init-header)
   (orgwise--enter-evil-normal-state))
 
@@ -217,7 +221,7 @@ DATE defaults to `orgwise-today' when computing due counts."
  "r" #'orgwise-sources-review
  "D" #'orgwise-sources-digest
  "e" #'orgwise-sources-export
- "g" #'tabulated-list-revert
+ "g" #'revert-buffer
  "q" #'quit-window)
 
 ;;;###autoload
@@ -284,7 +288,7 @@ DATE defaults to `orgwise-today' when computing due counts."
                          count due (symbol-name tuning))
                  'face 'orgwise-meta))
         (insert (propertize
-                 "Keys: [RET/o] open  [./a] act  [n] note  [c] recolour  [f] tune  [r] review  [D] digest  [e] export  []/[] next/prev\n"
+                 "Keys: [RET/o] open  [./a] act  [n] note  [c] recolour  [f] tune  [r] review  [D] digest  [e] export  ]/[ next/prev\n"
                  'face 'orgwise-meta))
         (insert "\n")
         (dolist (hl hls)
@@ -324,7 +328,10 @@ DATE defaults to `orgwise-today' when computing due counts."
                                  (list 'orgwise-highlight-id id
                                        'orgwise-highlight-start start))
             (insert "\n")))))
-    (goto-char (min pos (point-max)))))
+    (goto-char (min pos (point-max)))
+    (unless (get-text-property (point) 'orgwise-highlight-id)
+      (goto-char (or (next-single-property-change (point-min) 'orgwise-highlight-id)
+                     (point-min))))))
 
 (defun orgwise-source-view-next ()
   "Move point to the next highlight in Source Reading View."
@@ -447,7 +454,10 @@ Review, \\[orgwise-source-view-digest] starts a scoped Digest,
   :group 'orgwise
   (setq-local revert-buffer-function
               (lambda (_ignore-auto _noconfirm)
+                (orgwise--maybe-sync-before-open)
                 (orgwise-source-view--render)))
+  (setq-local orgwise-refresh-view-function
+              (lambda (&optional _id) (orgwise-source-view--render)))
   (setq-local orgwise-highlight-at-point-function
               #'orgwise-source-view--highlight-at-point)
   (orgwise--enter-evil-normal-state))
@@ -494,7 +504,8 @@ Review, \\[orgwise-source-view-digest] starts a scoped Digest,
       (orgwise-source-view-mode)
       (setq orgwise-source-view--source-key source-key)
       (orgwise-source-view--render)
-      (goto-char (point-min)))
+      (goto-char (or (next-single-property-change (point-min) 'orgwise-highlight-id)
+                     (point-min))))
     (pop-to-buffer buf)
     buf))
 
@@ -549,7 +560,7 @@ Review, \\[orgwise-source-view-digest] starts a scoped Digest,
         (let ((color (or (plist-get hl :color) "yellow"))
               (text (or (plist-get hl :text) ""))
               (note (plist-get hl :note)))
-          (insert (format "> %s\n" text))
+          (insert (orgwise--markdown-blockquote text) "\n")
           (insert (format "— *%s*\n" (orgwise-color-display-label color)))
           (when (and note (not (string-empty-p note)))
             (insert (format "\nNote: %s\n" note)))

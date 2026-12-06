@@ -128,7 +128,7 @@ reviews marked, \\[orgwise-browse-digest-marked] digests marked.
 \\[orgwise-browse-filter-text], \\[orgwise-browse-filter-color],
 \\[orgwise-browse-filter-source] and \\[orgwise-browse-filter-tag]
 filter the list.  \\[orgwise-browse-clear-filters] clears filters.
-\\[tabulated-list-revert] reloads the list."
+\\[revert-buffer] reloads the list."
   :group 'orgwise
   (setq tabulated-list-format
         [("*" 1 t)
@@ -142,6 +142,12 @@ filter the list.  \\[orgwise-browse-clear-filters] clears filters.
   (setq tabulated-list-padding 1)
   (setq orgwise-browse--marked (make-hash-table :test #'equal))
   (setq orgwise-browse--preview-enabled orgwise-browse-preview)
+  (setq-local revert-buffer-function
+              (lambda (&rest _)
+                (orgwise--maybe-sync-before-open)
+                (orgwise-browse--refresh)))
+  (setq-local orgwise-refresh-view-function
+              (lambda (&optional _id) (orgwise-browse--refresh)))
   (add-hook 'post-command-hook #'orgwise-browse--update-preview nil t)
   (add-hook 'kill-buffer-hook #'orgwise-browse--close-preview nil t)
   (tabulated-list-init-header)
@@ -341,7 +347,6 @@ When FORCE is non-nil, re-render even if the highlight id did not change."
                   (or (plist-get filters :text) "*")
                   (if (plist-get filters :muted) "yes" "no")
                   (if (> marked 0) (format "  marked:%d" marked) ""))))
-  (tabulated-list-revert)
   (tabulated-list-print t)
   (orgwise-browse--update-preview t))
 
@@ -408,10 +413,8 @@ When FORCE is non-nil, re-render even if the highlight id did not change."
   "Add review TAG to all marked highlights (or the highlight at point)."
   (interactive
    (list (completing-read "Add review tag: " (orgwise-all-tags) nil nil)))
-  (let ((clean (string-trim tag))
+  (let ((clean (orgwise--validate-review-tag (string-trim tag)))
         (ids (orgwise-browse--target-ids)))
-    (when (string-empty-p clean)
-      (user-error "Tag cannot be empty"))
     (dolist (id ids)
       (orgwise-add-tag id clean))
     (orgwise-browse--refresh)))
@@ -420,10 +423,8 @@ When FORCE is non-nil, re-render even if the highlight id did not change."
   "Remove review TAG from all marked highlights (or the highlight at point)."
   (interactive
    (list (completing-read "Remove review tag: " (orgwise-all-tags) nil nil)))
-  (let ((clean (string-trim tag))
+  (let ((clean (orgwise--validate-review-tag (string-trim tag)))
         (ids (orgwise-browse--target-ids)))
-    (when (string-empty-p clean)
-      (user-error "Tag cannot be empty"))
     (dolist (id ids)
       (orgwise-remove-tag id clean))
     (orgwise-browse--refresh)))
@@ -466,7 +467,7 @@ When FORCE is non-nil, re-render even if the highlight id did not change."
          (let ((text (or (plist-get hl :text) ""))
                (note (plist-get hl :note))
                (src (or (plist-get hl :source-title) "")))
-           (concat "> " text "\n"
+           (concat (orgwise--markdown-blockquote text) "\n"
                    (when (and note (not (string-empty-p note)))
                      (format "\nNote: %s\n" note))
                    (unless (string-empty-p src)
@@ -691,7 +692,7 @@ KEYFN returns a string or a list of strings."
   :group 'orgwise
   (setq-local revert-buffer-function
               (lambda (&rest _)
-                (orgwise--ensure)
+                (orgwise--maybe-sync-before-open)
                 (orgwise-stats--render)))
   (orgwise--enter-evil-normal-state))
 
@@ -705,7 +706,7 @@ KEYFN returns a string or a list of strings."
 (defun orgwise-stats ()
   "Show totals, colours, tags, sources, months, streak and due counts."
   (interactive)
-  (orgwise--ensure)
+  (orgwise--maybe-sync-before-open)
   (with-current-buffer (get-buffer-create "*orgwise-stats*")
     (orgwise-stats-mode)
     (orgwise-stats--render)

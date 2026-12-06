@@ -210,16 +210,24 @@ the current date, YYYY-MM-DD.  Signals when ID is unknown."
   "Clear the mute flag on highlight ID."
   (orgwise--set-muted id nil))
 
+(defun orgwise--validate-review-tag (tag)
+  "Validate Review Tag TAG, signalling a `user-error' if invalid.
+TAG must be a non-empty string of letters, digits, hyphens,
+underscores, @, # or % (no whitespace or colons).  Return TAG."
+  (unless (and (stringp tag) (string-match-p "\\`[[:alnum:]_@#%-]+\\'" tag))
+    (user-error "Invalid Review Tag: %s" tag))
+  tag)
+
 ;;;###autoload
 (defun orgwise-add-tag (id tag)
   "Add TAG to the review tags of highlight ID.
-TAG must be an Org tag: letters, digits, underscore, @, # or %.
-The Org file is unchanged.  Return the public plist."
+TAG must be a valid Review Tag: letters, digits, hyphens,
+underscore, @, # or %.  The Org file is unchanged.  Return the
+public plist."
   (orgwise--ensure)
   (unless (gethash id orgwise--highlights)
     (user-error "Unknown highlight: %s" id))
-  (unless (and (stringp tag) (string-match-p "\\`[[:alnum:]_@#%]+\\'" tag))
-    (user-error "Not an Org tag: %s" tag))
+  (orgwise--validate-review-tag tag)
   (orgwise-journal-append 'tag-add :hid id :tag tag)
   (orgwise--public id))
 
@@ -230,8 +238,7 @@ The Org file is unchanged.  Return the public plist."
   (orgwise--ensure)
   (unless (gethash id orgwise--highlights)
     (user-error "Unknown highlight: %s" id))
-  (unless (and (stringp tag) (string-match-p "\\`[[:alnum:]_@#%]+\\'" tag))
-    (user-error "Not an Org tag: %s" tag))
+  (orgwise--validate-review-tag tag)
   (orgwise-journal-append 'tag-remove :hid id :tag tag)
   (orgwise--public id))
 
@@ -261,8 +268,7 @@ event ids.  The Org file is never mutated."
          (to-remove (cl-remove-if (lambda (tag) (member tag cleaned)) current))
          (event-ids nil))
     (dolist (tag cleaned)
-      (unless (string-match-p "\\`[[:alnum:]_@#%]+\\'" tag)
-        (user-error "Not an Org tag: %s" tag)))
+      (orgwise--validate-review-tag tag))
     (dolist (tag to-add)
       (push (plist-get (orgwise-journal-append 'tag-add :hid id :tag tag) :id)
             event-ids))
@@ -410,30 +416,6 @@ omitted.  Optional SCOPE is a plist supporting `:source-key',
   "Keymap for `orgwise-review-mode'.
 The same keys are bound in Evil's normal state when Evil is loaded.")
 
-(declare-function evil-set-initial-state "evil" (mode state))
-(declare-function evil-define-key* "evil" (state keymap key def &rest bindings))
-(declare-function evil-normal-state "evil" (&optional arg))
-
-(defun orgwise--install-evil-keys (mode keymap &rest bindings)
-  "Register Evil normal-state BINDINGS for MODE in KEYMAP.
-BINDINGS is an alternating list of KEY and DEF passed to
-`evil-define-key*'.  Does nothing when Evil is not loaded, and
-also hooks `evil-mode-hook' so bindings are installed if Evil
-loads later."
-  (let ((install
-         (lambda ()
-           (when (fboundp 'evil-set-initial-state)
-             (evil-set-initial-state mode 'normal))
-           (when (and bindings (fboundp 'evil-define-key*))
-             (apply #'evil-define-key* 'normal keymap bindings)))))
-    (add-hook 'evil-mode-hook install)
-    (funcall install)))
-
-(defun orgwise--enter-evil-normal-state ()
-  "Switch the current buffer to Evil normal state when Evil is loaded."
-  (when (fboundp 'evil-normal-state)
-    (evil-normal-state)))
-
 ;; Evil may load before or after this library.  `orgwise--install-evil-keys'
 ;; registers on `evil-mode-hook' for the later case and runs immediately
 ;; for the earlier one.  The review keymap itself already has the same
@@ -478,6 +460,8 @@ keys are bound there too, so `g' keeps the highlight rather than
 running Evil's goto prefix."
   :group 'orgwise
   (setq-local revert-buffer-function #'orgwise-review--refresh)
+  (setq-local orgwise-refresh-view-function
+              (lambda (&optional _id) (orgwise-review--show)))
   (orgwise--enter-evil-normal-state))
 
 ;; `define-derived-mode' installs its own sparse keymap if ours was
@@ -515,7 +499,8 @@ Return nil if the source file is unavailable."
                      (skip-chars-backward " \t\n")
                      (point))))
           (when (< beg end)
-            (string-trim (buffer-substring-no-properties beg end))))))))
+            (orgwise--strip-markup
+             (buffer-substring-no-properties beg end))))))))
 
 (defun orgwise-review-toggle-context ()
   "Toggle live multi-paragraph context for the highlight on screen."
@@ -623,7 +608,8 @@ Return nil if the source file is unavailable."
     (goto-char (point-min))))
 
 (defun orgwise-review--refresh (&rest _ignore)
-  "Rebuild the review view from the store."
+  "Sync journals and rebuild the review view from the store."
+  (orgwise--maybe-sync-before-open)
   (orgwise-review--show))
 
 (defun orgwise-review--advance ()
@@ -796,10 +782,19 @@ bring it back."
     (pop-to-buffer buf)))
 
 (defun orgwise-review-toggle-view ()
-  "Switch the remaining review queue to the scrollable Daily Digest view."
+  "Switch the remaining review queue to the scrollable Daily Digest view.
+Caps the handed-off batch to `orgwise-digest-limit' unless the session
+scope explicitly specifies `:limit' or `:ids'."
   (interactive)
-  (let ((remaining (copy-sequence orgwise-review--queue))
-        (scope orgwise-review--scope))
+  (let* ((scope orgwise-review--scope)
+         (explicit (and scope
+                        (or (plist-member scope :limit)
+                            (plist-member scope :ids))))
+         (remaining (copy-sequence orgwise-review--queue)))
+    (when (and (not explicit)
+               (integerp orgwise-digest-limit)
+               (> orgwise-digest-limit 0))
+      (setq remaining (seq-take remaining orgwise-digest-limit)))
     (if (null remaining)
         (message "Orgwise: no highlights remaining in this session")
       (require 'orgwise-digest)
@@ -917,11 +912,18 @@ CANDIDATES is empty."
          (not (plist-get hl :missing))
          (not (and rv (plist-get rv :muted))))))
 
+(defun orgwise--hotd-eligible-p (id)
+  "Return non-nil when ID is eligible for Highlight of the Day.
+Excludes missing, muted, pruned, and `never'-tuned highlights."
+  (and (orgwise--available-p id)
+       (not (gethash id orgwise--pruned))
+       (not (orgwise-tuning-excluded-p id))))
+
 (defun orgwise--hotd-candidates ()
   "Return ids eligible for the highlight of the day."
   (let (ids)
     (maphash (lambda (id _hl)
-               (when (orgwise--available-p id)
+               (when (orgwise--hotd-eligible-p id)
                  (push id ids)))
              orgwise--highlights)
     ids))
@@ -951,17 +953,17 @@ from the ids and how often each has been the highlight of the
 day, and it sticks for that DATE until the highlight disappears
 or is muted.  The impression count increases once, the first time
 DATE is chosen."
-  (orgwise--ensure)
+  (orgwise--sync-journal)
   (let* ((date (or date (orgwise-today)))
          (sticky (and (equal date (plist-get orgwise--hotd :date))
                       (plist-get orgwise--hotd :id)))
-         (id (if (and sticky (orgwise--available-p sticky))
+         (id (if (and sticky (orgwise--hotd-eligible-p sticky))
                  sticky
                (orgwise-pick-hotd (orgwise--hotd-candidates)
                                   date
                                   (orgwise--impression-alist)))))
     (when id
-      (unless (and sticky (equal id sticky) (orgwise--available-p sticky))
+      (unless (and sticky (equal id sticky) (orgwise--hotd-eligible-p sticky))
         (orgwise-journal-append 'hotd-pick :date date :hid id))
       (orgwise--public id))))
 
