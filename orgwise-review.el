@@ -410,30 +410,6 @@ omitted.  Optional SCOPE is a plist supporting `:source-key',
   "Keymap for `orgwise-review-mode'.
 The same keys are bound in Evil's normal state when Evil is loaded.")
 
-(declare-function evil-set-initial-state "evil" (mode state))
-(declare-function evil-define-key* "evil" (state keymap key def &rest bindings))
-(declare-function evil-normal-state "evil" (&optional arg))
-
-(defun orgwise--install-evil-keys (mode keymap &rest bindings)
-  "Register Evil normal-state BINDINGS for MODE in KEYMAP.
-BINDINGS is an alternating list of KEY and DEF passed to
-`evil-define-key*'.  Does nothing when Evil is not loaded, and
-also hooks `evil-mode-hook' so bindings are installed if Evil
-loads later."
-  (let ((install
-         (lambda ()
-           (when (fboundp 'evil-set-initial-state)
-             (evil-set-initial-state mode 'normal))
-           (when (and bindings (fboundp 'evil-define-key*))
-             (apply #'evil-define-key* 'normal keymap bindings)))))
-    (add-hook 'evil-mode-hook install)
-    (funcall install)))
-
-(defun orgwise--enter-evil-normal-state ()
-  "Switch the current buffer to Evil normal state when Evil is loaded."
-  (when (fboundp 'evil-normal-state)
-    (evil-normal-state)))
-
 ;; Evil may load before or after this library.  `orgwise--install-evil-keys'
 ;; registers on `evil-mode-hook' for the later case and runs immediately
 ;; for the earlier one.  The review keymap itself already has the same

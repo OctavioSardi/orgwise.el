@@ -369,6 +369,78 @@ invokes `org-capture' with this template key."
   "Face for highlight notes."
   :group 'orgwise)
 
+;;; Optional Evil integration
+
+(defvar evil-snipe-disabled-modes)
+(defvar evil-snipe-local-mode)
+(defvar evil-snipe-override-local-mode)
+(declare-function evil-set-initial-state "evil" (mode state))
+(declare-function evil-define-key* "evil" (state keymap key def &rest bindings))
+(declare-function evil-normal-state "evil" (&optional arg))
+(declare-function evil-insert-state "evil" (&optional arg))
+(declare-function evil-snipe-local-mode "evil-snipe" (&optional arg))
+(declare-function evil-snipe-override-local-mode "evil-snipe" (&optional arg))
+
+(defvar orgwise--evil-snipe-excluded-modes nil
+  "Major modes to exclude from `evil-snipe-disabled-modes'.")
+
+(defun orgwise--apply-evil-snipe-exclusions (&optional _file)
+  "Register `orgwise--evil-snipe-excluded-modes' in `evil-snipe-disabled-modes'."
+  (when (boundp 'evil-snipe-disabled-modes)
+    (dolist (mode orgwise--evil-snipe-excluded-modes)
+      (add-to-list 'evil-snipe-disabled-modes mode))))
+
+(defun orgwise--disable-evil-snipe (mode)
+  "Exclude MODE from `evil-snipe-disabled-modes' now and after `evil-snipe' loads."
+  (unless (memq mode orgwise--evil-snipe-excluded-modes)
+    (push mode orgwise--evil-snipe-excluded-modes))
+  (orgwise--apply-evil-snipe-exclusions)
+  (add-hook 'after-load-functions #'orgwise--apply-evil-snipe-exclusions)
+  (add-hook 'evil-snipe-mode-hook #'orgwise--apply-evil-snipe-exclusions)
+  (add-hook 'evil-snipe-override-mode-hook #'orgwise--apply-evil-snipe-exclusions))
+
+(defun orgwise--install-evil-state-keys (mode initial-state keymap &rest bindings)
+  "Register Evil INITIAL-STATE and normal-state BINDINGS for MODE in KEYMAP.
+BINDINGS is an alternating list of KEY and DEF passed to
+`evil-define-key*'.  Does nothing when Evil is not loaded, and
+also hooks `evil-mode-hook' so bindings are installed if Evil
+loads later."
+  (let ((install
+         (lambda ()
+           (when (fboundp 'evil-set-initial-state)
+             (evil-set-initial-state mode initial-state))
+           (when (and bindings (fboundp 'evil-define-key*))
+             (apply #'evil-define-key* 'normal keymap bindings)))))
+    (add-hook 'evil-mode-hook install)
+    (funcall install)))
+
+(defun orgwise--install-evil-keys (mode keymap &rest bindings)
+  "Register Evil normal-state BINDINGS and `evil-snipe' exclusion for MODE.
+KEYMAP and BINDINGS are passed to `orgwise--install-evil-state-keys'
+with `normal' as the initial state."
+  (orgwise--disable-evil-snipe mode)
+  (apply #'orgwise--install-evil-state-keys mode 'normal keymap bindings))
+
+(defun orgwise--enter-evil-normal-state ()
+  "Switch the current buffer to Evil normal state and suppress `evil-snipe'.
+Turns off `evil-snipe-local-mode' and `evil-snipe-override-local-mode'
+when active so Orgwise keybindings are never shadowed."
+  (when (fboundp 'evil-normal-state)
+    (evil-normal-state))
+  (when (and (boundp 'evil-snipe-local-mode)
+             evil-snipe-local-mode
+             (fboundp 'evil-snipe-local-mode))
+    (evil-snipe-local-mode -1))
+  (when (and (boundp 'evil-snipe-override-local-mode)
+             evil-snipe-override-local-mode
+             (fboundp 'evil-snipe-override-local-mode))
+    (evil-snipe-override-local-mode -1)))
+
+(defun orgwise--enter-evil-insert-state ()
+  "Switch the current buffer to Evil insert state when Evil is loaded."
+  (when (fboundp 'evil-insert-state)
+    (evil-insert-state)))
+
 (provide 'orgwise-core)
 
 ;; Local Variables:
