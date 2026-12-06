@@ -1,7 +1,7 @@
 EMACS ?= emacs
-ELS = orgwise.el orgwise-parse.el orgwise-index.el orgwise-author.el \
-	orgwise-review.el orgwise-digest.el orgwise-browse.el orgwise-missing.el \
-	orgwise-actions.el orgwise-sources.el orgwise-import.el
+ELS = orgwise.el orgwise-core.el orgwise-parse.el orgwise-index.el \
+	orgwise-author.el orgwise-review.el orgwise-digest.el orgwise-browse.el \
+	orgwise-missing.el orgwise-actions.el orgwise-sources.el orgwise-import.el
 export LANG := C.UTF-8
 
 .PHONY: all compile test checkdoc lint clean
