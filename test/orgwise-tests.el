@@ -4290,5 +4290,389 @@
           (when (buffer-live-p buf)
             (kill-buffer buf)))))))
 
+;;; Ticket #23: Library views, Markdown export, nearest-match jump & importer
+
+(ert-deftest orgwise-missing-view-formatting-initial-point-and-sync ()
+  "Missing view omits ease, formats roles/headings/intervals, sets point, and syncs."
+  (orgwise-with-temp-home
+    (let* ((orgwise-now-function (lambda () (encode-time 0 0 12 10 4 2026 t)))
+           (file (orgwise-test-write
+                  "book.org"
+                  (concat "#+title: Systems Book\n\n"
+                          "* Part One\n"
+                          "** Chapter Two\n"
+                          "[[hl:green][Short interval vanished quote.]]\n"
+                          "[[hl:blue][Long interval vanished quote.]]\n"
+                          "[[hl:yellow][Still active quote.]]\n")))
+           (_ (orgwise-index))
+           (id-short (plist-get (orgwise-test-find "Short interval vanished quote.") :id))
+           (id-long (plist-get (orgwise-test-find "Long interval vanished quote.") :id)))
+      ;; Grade id-short twice -> 6d interval; grade id-long 5 times -> months interval.
+      (orgwise-grade id-short 'good "2026-04-01")
+      (orgwise-grade id-short 'good "2026-04-02")
+      (orgwise-grade id-long 'good "2026-04-01")
+      (orgwise-grade id-long 'good "2026-04-02")
+      (orgwise-grade id-long 'good "2026-04-03")
+      (orgwise-grade id-long 'good "2026-04-04")
+      (orgwise-grade id-long 'good "2026-04-05")
+      ;; Externally remove the two highlights without calling orgwise-index;
+      ;; orgwise-missing should sync freshness on open.
+      (let ((coding-system-for-write 'utf-8-unix))
+        (write-region
+         (concat "#+title: Systems Book\n\n"
+                 "* Part One\n"
+                 "** Chapter Two\n"
+                 "[[hl:yellow][Still active quote.]]\n")
+         nil file nil 'silent))
+      (set-file-times file (time-add (current-time) 5))
+      (unwind-protect
+          (save-window-excursion
+            (orgwise-missing)
+            (with-current-buffer "*orgwise-missing*"
+              (should (derived-mode-p 'orgwise-missing-mode))
+              ;; Point lands directly on the first Missing entry.
+              (let ((at-pt (orgwise-highlight-at-point)))
+                (should at-pt)
+                (should (member (plist-get at-pt :id) (list id-short id-long))))
+              (let ((content (buffer-string)))
+                ;; Omits SM-2 ease jargon.
+                (should-not (string-match-p "\\bease\\b" content))
+                ;; Formats intervals concisely (6d and months).
+                (should (string-match-p "interval 6d\\b" content))
+                (should (string-match-p "interval [0-9]+mo\\b" content))
+                ;; Displays Colour Role labels rather than raw upcased colour names.
+                (should (string-match-p "green (Idea)" content))
+                (should (string-match-p "blue (Reference)" content))
+                ;; Formats multi-level :heading paths as "Parent / Child".
+                (should (string-match-p "Part One / Chapter Two" content))
+                (should-not (string-match-p "(Part One Chapter Two)" content)))
+              ;; Write a remote-host prune event for id-short while Emacs is running,
+              ;; then press revert-buffer (`g') and confirm it syncs and disappears.
+              (let ((remote-file (expand-file-name "remote-host.eld"
+                                                   (orgwise-events-directory))))
+                (make-directory (orgwise-events-directory) t)
+                (let ((coding-system-for-write 'utf-8-unix))
+                  (write-region
+                   (concat (prin1-to-string
+                            (list :id "remote-host:1"
+                                  :type 'prune
+                                  :ts "2026-04-10T12:00:05.000Z"
+                                  :host "remote-host"
+                                  :seq 1
+                                  :hid id-short))
+                           "\n")
+                   nil remote-file nil 'silent)))
+              (revert-buffer nil t)
+              (let ((content (buffer-string)))
+                (should-not (string-match-p "Short interval vanished quote\\." content))
+                (should (string-match-p "Long interval vanished quote\\." content)))
+              ;; Point still lands on the remaining Missing entry after revert.
+              (let ((at-pt (orgwise-highlight-at-point)))
+                (should at-pt)
+                (should (equal (plist-get at-pt :id) id-long)))))
+        (when (get-buffer "*orgwise-missing*")
+          (kill-buffer "*orgwise-missing*"))))))
+
+(ert-deftest orgwise-library-refresh-syncs-freshness-and-remote-journals ()
+  "Refreshing Browse, Sources, Source Reading View, and Stats syncs live."
+  (orgwise-with-temp-home
+    (let* ((orgwise-now-function (lambda () (encode-time 0 0 12 10 4 2026 t)))
+           (orgwise-browse-preview t)
+           (file (orgwise-test-write
+                  "alpha.org"
+                  (concat "* Alpha Source\n"
+                          ":PROPERTIES:\n"
+                          ":URL: https://example.com/alpha\n"
+                          ":END:\n"
+                          "[[hl:yellow][Initial alpha highlight]]\n")))
+           (_ (orgwise-index))
+           (hl-id (plist-get (orgwise-test-find "Initial alpha highlight") :id))
+           (remote-file (expand-file-name "peer-host.eld" (orgwise-events-directory)))
+           (append-remote
+            (lambda (seq type &rest payload)
+              (make-directory (orgwise-events-directory) t)
+              (let ((coding-system-for-write 'utf-8-unix))
+                (write-region
+                 (concat (prin1-to-string
+                          (append (list :id (format "peer-host:%d" seq)
+                                        :type type
+                                        :ts (format "2026-04-10T12:00:%02d.000Z" seq)
+                                        :host "peer-host"
+                                        :seq seq)
+                                  payload))
+                         "\n")
+                 nil remote-file 'append 'silent)))))
+      (unwind-protect
+          (save-window-excursion
+            ;; 1. Browse: revert-buffer syncs external Org edit + remote journal,
+            ;; updates header and preview, and prints the tabulated list once.
+            (orgwise-browse)
+            (with-current-buffer "*orgwise-browse*"
+              (should (eq (key-binding (kbd "g")) #'revert-buffer))
+              ;; Externally add a second highlight to alpha.org and a remote tag.
+              (let ((coding-system-for-write 'utf-8-unix))
+                (write-region
+                 (concat "* Alpha Source\n"
+                         ":PROPERTIES:\n"
+                         ":URL: https://example.com/alpha\n"
+                         ":END:\n"
+                         "[[hl:yellow][Initial alpha highlight]]\n"
+                         "[[hl:green][Second alpha highlight]]\n")
+                 nil file nil 'silent))
+              (set-file-times file (time-add (current-time) 5))
+              (funcall append-remote 1 'tag-add :hid hl-id :tag "remote-synced")
+              (let ((print-calls 0)
+                    (orig-print (symbol-function 'tabulated-list-print)))
+                (cl-letf (((symbol-function 'tabulated-list-print)
+                           (lambda (&rest args)
+                             (setq print-calls (1+ print-calls))
+                             (apply orig-print args))))
+                  (revert-buffer nil t))
+                (should (= print-calls 1)))
+              (let ((content (buffer-string)))
+                (should (string-match-p "Second alpha highlight" content))
+                (should (string-match-p "remote-synced" content)))
+              (should (stringp header-line-format))
+              (should (string-match-p "Orgwise" header-line-format))
+              ;; Move to the tagged highlight and confirm preview reflects remote tag.
+              (goto-char (point-min))
+              (search-forward "Initial alpha highlight")
+              (orgwise-browse--update-preview t)
+              (with-current-buffer orgwise-browse-preview-buffer
+                (should (string-match-p "remote-synced" (buffer-string)))))
+            ;; 2. Sources: `g' is revert-buffer and syncs external file + remote tune.
+            (orgwise-sources)
+            (with-current-buffer "*orgwise-sources*"
+              (should (eq (key-binding (kbd "g")) #'revert-buffer))
+              (let ((beta (orgwise-test-write
+                           "beta.org"
+                           (concat "* Beta Source\n"
+                                   ":PROPERTIES:\n"
+                                   ":URL: https://example.com/beta\n"
+                                   ":END:\n"
+                                   "[[hl:blue][Beta highlight]]\n"))))
+                (set-file-times beta (time-add (current-time) 10)))
+              (funcall append-remote 2 'tune
+                       :scope 'source :target "https://example.com/alpha" :level 'less)
+              (revert-buffer nil t)
+              (let ((content (buffer-string)))
+                (should (string-match-p "Beta Source" content))
+                (should (string-match-p "less" content))))
+            ;; 3. Source Reading View: revert-buffer syncs external edit + remote tune.
+            (let ((sbuf (orgwise-source-view "https://example.com/alpha")))
+              (unwind-protect
+                  (with-current-buffer sbuf
+                    (let ((coding-system-for-write 'utf-8-unix))
+                      (write-region
+                       (concat "* Alpha Source\n"
+                               ":PROPERTIES:\n"
+                               ":URL: https://example.com/alpha\n"
+                               ":END:\n"
+                               "[[hl:yellow][Initial alpha highlight]]\n"
+                               "[[hl:green][Second alpha highlight]]\n"
+                               "[[hl:purple][Third alpha highlight]]\n")
+                       nil file nil 'silent))
+                    (set-file-times file (time-add (current-time) 15))
+                    (funcall append-remote 3 'tune
+                             :scope 'source :target "https://example.com/alpha" :level 'more)
+                    (revert-buffer nil t)
+                    (let ((content (buffer-string)))
+                      (should (string-match-p "Third alpha highlight" content))
+                      (should (string-match-p "Tuning: more" content))))
+                (when (buffer-live-p sbuf) (kill-buffer sbuf))))
+            ;; 4. Stats: revert-buffer syncs external file + remote mute.
+            (orgwise-stats)
+            (with-current-buffer "*orgwise-stats*"
+              (should (string-match-p "Highlights: 4 active, 0 muted" (buffer-string)))
+              (funcall append-remote 4 'mute :hid hl-id)
+              (revert-buffer nil t)
+              (should (string-match-p "Highlights: 3 active, 1 muted" (buffer-string)))))
+        (dolist (name (list "*orgwise-browse*" orgwise-browse-preview-buffer
+                            "*orgwise-sources*" "*orgwise-stats*"))
+          (when (get-buffer name) (kill-buffer name)))))))
+
+(ert-deftest orgwise-source-view-key-hint-and-initial-point ()
+  "Source Reading View shows ]/[ key hint and places point on first Highlight."
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "essay.org"
+     (concat "* Clean Architecture\n"
+             ":PROPERTIES:\n"
+             ":URL: https://example.com/clean-arch\n"
+             ":END:\n"
+             "[[hl:yellow][First highlight in reading order]]\n"
+             "[[hl:green][Second highlight in reading order]]\n"))
+    (orgwise-index)
+    (let ((buf (orgwise-source-view "https://example.com/clean-arch")))
+      (unwind-protect
+          (with-current-buffer buf
+            (let ((content (buffer-string)))
+              (should (string-match-p (regexp-quote "]/[ next/prev") content))
+              (should-not (string-match-p (regexp-quote "[]/[]") content)))
+            ;; Point lands immediately on the first Highlight without cursor movement.
+            (let ((at-pt (orgwise-highlight-at-point)))
+              (should at-pt)
+              (should (equal (plist-get at-pt :text)
+                             "First highlight in reading order")))
+            ;; Actions (such as recolouring) work immediately at initial point.
+            (orgwise-source-view-recolor "purple")
+            (should (equal (plist-get (orgwise-test-find
+                                       "First highlight in reading order")
+                                      :color)
+                           "purple")))
+        (when (buffer-live-p buf) (kill-buffer buf))))))
+
+(ert-deftest orgwise-markdown-exports-quote-multiline-highlights ()
+  "Source summary and Browse bulk Markdown exports prefix every line with `> '."
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "poetry.org"
+     (concat "* Multiline Source\n"
+             ":PROPERTIES:\n"
+             ":URL: https://example.com/multiline\n"
+             ":END:\n"
+             "[[hl:green][First quoted line\n"
+             "Second quoted line\n"
+             "Third quoted line]][fn:: Multi-line note check]\n"))
+    (orgwise-index)
+    ;; 1. Source Reading View Markdown summary export.
+    (let ((md (orgwise-format-source-summary "https://example.com/multiline" 'markdown)))
+      (should (string-match-p
+               (regexp-quote "> First quoted line\n> Second quoted line\n> Third quoted line\n")
+               md)))
+    ;; 2. Browse bulk Markdown export.
+    (let ((out-file (expand-file-name "bulk.md" orgwise-directory)))
+      (unwind-protect
+          (save-window-excursion
+            (orgwise-browse)
+            (with-current-buffer "*orgwise-browse*"
+              (orgwise-browse-bulk-export 'markdown out-file)))
+        (when (get-buffer "*orgwise-browse*")
+          (kill-buffer "*orgwise-browse*"))
+        (when (get-buffer orgwise-browse-preview-buffer)
+          (kill-buffer orgwise-browse-preview-buffer)))
+      (let ((bulk-md (with-temp-buffer
+                       (insert-file-contents out-file)
+                       (buffer-string))))
+        (should (string-match-p
+                 (regexp-quote "> First quoted line\n> Second quoted line\n> Third quoted line\n")
+                 bulk-md))))))
+
+(ert-deftest orgwise-goto-highlight-jumps-to-nearest-duplicate ()
+  "Opening or Consult-previewing duplicate Highlights lands on nearest match."
+  (orgwise-with-temp-home
+    (let* ((file (orgwise-test-write
+                  "dups.org"
+                  (concat "#+title: Duplicates\n\n"
+                          "* Chapter One\n"
+                          "Opening paragraph before first match.\n"
+                          "[[hl:yellow][Repeated insight]]\n\n"
+                          "* Chapter Two\n"
+                          "Lots of intervening text between the two identical highlights.\n"
+                          "[[hl:yellow][Repeated insight]]\n")))
+           (_ (orgwise-index))
+           (matches (sort (cl-remove-if-not
+                           (lambda (h) (equal (plist-get h :text) "Repeated insight"))
+                           (orgwise-highlights))
+                          (lambda (a b)
+                            (< (plist-get a :position) (plist-get b :position)))))
+           (hl1 (nth 0 matches))
+           (hl2 (nth 1 matches))
+           (id1 (plist-get hl1 :id))
+           (id2 (plist-get hl2 :id))
+           (pos1 (plist-get hl1 :position))
+           (pos2 (plist-get hl2 :position)))
+      (should (= (length matches) 2))
+      (should (< pos1 pos2))
+      (unwind-protect
+          (progn
+            ;; 1. orgwise-open lands on the second occurrence for id2 and first for id1.
+            (orgwise-open id2)
+            (should (= (point) pos2))
+            (orgwise-open id1)
+            (should (= (point) pos1))
+            ;; 2. Consult search preview lands on the second occurrence for id2.
+            (let ((preview-point nil))
+              (cl-letf (((symbol-function 'consult--read)
+                         (lambda (cands &rest opts)
+                           (let* ((state (plist-get opts :state))
+                                  (cand2 (cl-find id2 cands
+                                                  :test (lambda (id c)
+                                                          (string-match-p (regexp-quote id) c)))))
+                             (should cand2)
+                             (funcall state 'setup nil)
+                             (funcall state 'preview cand2)
+                             (setq preview-point (window-point (selected-window)))
+                             (funcall state 'return cand2)
+                             cand2))))
+                (orgwise-search))
+              (should (= preview-point pos2))))
+        (when-let ((buf (find-buffer-visiting file)))
+          (kill-buffer buf))))))
+
+(ert-deftest orgwise-importer-reimport-sanitizes-note-fills ()
+  "Kindle and KOReader re-import note fills sanitize brackets and blank lines."
+  (orgwise-with-temp-home
+    ;; 1. Kindle re-import note fill with nested/unbalanced brackets and blank lines.
+    (let ((clip1 (expand-file-name "clip1.txt" root))
+          (clip2 (expand-file-name "clip2.txt" root))
+          (coding-system-for-write 'utf-8-unix))
+      (write-region
+       (concat "Deep Systems (Ada Lovelace)\n"
+               "- Your Highlight on page 10 | Location 100-110 | Added on Monday, January 1, 2026 10:00:00 AM\n"
+               "\n"
+               "Good abstractions hide complexity.\n"
+               "==========\n")
+       nil clip1 nil 'silent)
+      (let ((res1 (orgwise-import-kindle clip1)))
+        (should (= (plist-get res1 :added) 1))
+        (should (= (plist-get res1 :notes) 0)))
+      (write-region
+       (concat "Deep Systems (Ada Lovelace)\n"
+               "- Your Highlight on page 10 | Location 100-110 | Added on Monday, January 1, 2026 10:00:00 AM\n"
+               "\n"
+               "Good abstractions hide complexity.\n"
+               "==========\n"
+               "Deep Systems (Ada Lovelace)\n"
+               "- Your Note on page 10 | Location 100 | Added on Monday, January 1, 2026 10:01:00 AM\n"
+               "\n"
+               "See [[ref] note\n\nSecond paragraph]\n"
+               "==========\n")
+       nil clip2 nil 'silent)
+      (let ((res2 (orgwise-import-kindle clip2)))
+        (should (= (plist-get res2 :added) 0))
+        (should (= (plist-get res2 :notes) 1)))
+      (let ((hl (orgwise-test-find "Good abstractions hide complexity.")))
+        (should hl)
+        (should (equal (plist-get hl :note) "See ref note Second paragraph"))))
+    ;; 2. KOReader re-import note fill with brackets and blank lines.
+    (let ((ko1 (expand-file-name "ko1.json" root))
+          (ko2 (expand-file-name "ko2.json" root))
+          (coding-system-for-write 'utf-8-unix))
+      (write-region
+       (json-encode
+        `((title . "Clean Design")
+          (author . "Grace Hopper")
+          (entries . [((text . "Interfaces should stay shallow in surface.")
+                       (page . 42))])))
+       nil ko1 nil 'silent)
+      (let ((res1 (orgwise-import-koreader ko1)))
+        (should (= (plist-get res1 :added) 1))
+        (should (= (plist-get res1 :notes) 0)))
+      (write-region
+       (json-encode
+        `((title . "Clean Design")
+          (author . "Grace Hopper")
+          (entries . [((text . "Interfaces should stay shallow in surface.")
+                       (note . "Check [a [b]]\n\nFollow up]")
+                       (page . 42))])))
+       nil ko2 nil 'silent)
+      (let ((res2 (orgwise-import-koreader ko2)))
+        (should (= (plist-get res2 :added) 0))
+        (should (= (plist-get res2 :notes) 1)))
+      (let ((hl (orgwise-test-find "Interfaces should stay shallow in surface.")))
+        (should hl)
+        (should (equal (plist-get hl :note) "Check a b Follow up"))))))
+
 (provide 'orgwise-tests)
 ;;; orgwise-tests.el ends here

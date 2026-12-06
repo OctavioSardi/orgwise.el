@@ -182,6 +182,12 @@ Downcase, drop Org emphasis characters, and collapse whitespace."
     (if (<= (length s) n) s
       (concat (substring s 0 (max 0 (- n 3))) "..."))))
 
+(defun orgwise--markdown-blockquote (text)
+  "Return TEXT formatted as a Markdown blockquote with `> ' on every line."
+  (mapconcat (lambda (line) (concat "> " line))
+             (split-string (or text "") "\n")
+             "\n"))
+
 (defun orgwise-format-highlight (color text &optional note)
   "Return an Org hl: link for COLOR, TEXT and optional NOTE.
 TEXT that would break the link (`]]' or a trailing `]') is adjusted.
