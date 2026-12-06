@@ -286,21 +286,30 @@ When TARGET-ID is non-nil, place point on that card's start."
 (defun orgwise-digest-prev-highlight ()
   "Move point to the previous highlight card in the digest."
   (interactive)
-  (let* ((cur (get-text-property (point) 'orgwise-digest-id))
-         (start (if cur
-                    (or (previous-single-property-change
-                         (point) 'orgwise-digest-id)
-                        (point-min))
-                  (point)))
-         (prev (previous-single-property-change start 'orgwise-digest-id)))
-    (while (and prev (> prev (point-min))
-                (not (get-text-property (1- prev) 'orgwise-digest-id)))
-      (setq prev (previous-single-property-change prev 'orgwise-digest-id)))
-    (if (and prev (> prev (point-min))
-             (get-text-property (1- prev) 'orgwise-digest-id))
-        (let ((card-start (previous-single-property-change
-                           (1- prev) 'orgwise-digest-id)))
-          (goto-char (or card-start (point-min))))
+  (let* ((pt (point))
+         (cur (get-text-property pt 'orgwise-digest-id))
+         (start
+          (cond
+           (cur
+            (if (and (> pt (point-min))
+                     (equal (get-text-property (1- pt) 'orgwise-digest-id) cur))
+                (or (previous-single-property-change pt 'orgwise-digest-id)
+                    (point-min))
+              pt))
+           ((and (> pt (point-min))
+                 (get-text-property (1- pt) 'orgwise-digest-id))
+            (or (previous-single-property-change pt 'orgwise-digest-id)
+                (point-min)))
+           (t pt)))
+         (pos start))
+    (while (and (> pos (point-min))
+                (not (get-text-property (1- pos) 'orgwise-digest-id)))
+      (setq pos (or (previous-single-property-change pos 'orgwise-digest-id)
+                    (point-min))))
+    (if (and (> pos (point-min))
+             (get-text-property (1- pos) 'orgwise-digest-id))
+        (goto-char (or (previous-single-property-change pos 'orgwise-digest-id)
+                       (point-min)))
       (message "Orgwise: first highlight"))))
 
 (defalias 'orgwise-digest-next-card #'orgwise-digest-next-highlight)
