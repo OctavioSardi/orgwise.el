@@ -456,6 +456,8 @@ Review, \\[orgwise-source-view-digest] starts a scoped Digest,
               (lambda (_ignore-auto _noconfirm)
                 (orgwise--maybe-sync-before-open)
                 (orgwise-source-view--render)))
+  (setq-local orgwise-refresh-view-function
+              (lambda (&optional _id) (orgwise-source-view--render)))
   (setq-local orgwise-highlight-at-point-function
               #'orgwise-source-view--highlight-at-point)
   (orgwise--enter-evil-normal-state))

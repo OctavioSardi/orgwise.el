@@ -377,6 +377,11 @@ invokes `org-capture' with this template key."
   "Face for highlight notes."
   :group 'orgwise)
 
+(defvar-local orgwise-refresh-view-function nil
+  "Buffer-local function called to refresh an Orgwise view buffer.
+Called with one optional argument ID, the highlight identifier to keep
+focused when applicable.")
+
 ;;; Optional Evil integration
 
 (defvar evil-snipe-disabled-modes)
@@ -393,17 +398,23 @@ invokes `org-capture' with this template key."
   "Major modes to exclude from `evil-snipe-disabled-modes'.")
 
 (defun orgwise--apply-evil-snipe-exclusions (&optional _file)
-  "Register `orgwise--evil-snipe-excluded-modes' in `evil-snipe-disabled-modes'."
+  "Register `orgwise--evil-snipe-excluded-modes' in `evil-snipe-disabled-modes'.
+Once `evil-snipe-disabled-modes' is bound, removes itself from
+`after-load-functions'."
   (when (boundp 'evil-snipe-disabled-modes)
     (dolist (mode orgwise--evil-snipe-excluded-modes)
-      (add-to-list 'evil-snipe-disabled-modes mode))))
+      (add-to-list 'evil-snipe-disabled-modes mode))
+    (remove-hook 'after-load-functions #'orgwise--apply-evil-snipe-exclusions)))
 
 (defun orgwise--disable-evil-snipe (mode)
   "Exclude MODE from `evil-snipe-disabled-modes' now and after `evil-snipe' loads."
   (unless (memq mode orgwise--evil-snipe-excluded-modes)
     (push mode orgwise--evil-snipe-excluded-modes))
-  (orgwise--apply-evil-snipe-exclusions)
-  (add-hook 'after-load-functions #'orgwise--apply-evil-snipe-exclusions)
+  (if (boundp 'evil-snipe-disabled-modes)
+      (orgwise--apply-evil-snipe-exclusions)
+    ;; Use self-removing `after-load-functions' rather than
+    ;; `with-eval-after-load' to satisfy MELPA `package-lint'.
+    (add-hook 'after-load-functions #'orgwise--apply-evil-snipe-exclusions))
   (add-hook 'evil-snipe-mode-hook #'orgwise--apply-evil-snipe-exclusions)
   (add-hook 'evil-snipe-override-mode-hook #'orgwise--apply-evil-snipe-exclusions))
 

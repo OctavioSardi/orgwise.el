@@ -29,10 +29,6 @@
 (defvar orgwise-todo-file)
 (defvar orgwise-capture-template)
 (declare-function orgwise-missing--id-at-point "orgwise-missing")
-(declare-function orgwise-review--show "orgwise-review")
-(declare-function orgwise-digest--render "orgwise-digest" (&optional target-id))
-(declare-function orgwise-browse--refresh "orgwise-browse")
-(declare-function orgwise-source-view--render "orgwise-sources")
 (declare-function org-capture "org-capture")
 (declare-function org-roam-capture- "org-roam-capture")
 (declare-function org-roam-node-create "org-roam-node")
@@ -261,19 +257,8 @@ resolve it via `orgwise-highlight-at-point'."
 ID is the optional highlight identifier to keep focused."
   (when (buffer-live-p buf)
     (with-current-buffer buf
-      (cond
-       ((and (derived-mode-p 'orgwise-review-mode)
-             (fboundp 'orgwise-review--show))
-        (orgwise-review--show))
-       ((and (derived-mode-p 'orgwise-digest-mode)
-             (fboundp 'orgwise-digest--render))
-        (orgwise-digest--render id))
-       ((and (derived-mode-p 'orgwise-browse-mode)
-             (fboundp 'orgwise-browse--refresh))
-        (orgwise-browse--refresh))
-       ((and (derived-mode-p 'orgwise-source-view-mode)
-             (fboundp 'orgwise-source-view--render))
-        (orgwise-source-view--render))))))
+      (when (functionp orgwise-refresh-view-function)
+        (funcall orgwise-refresh-view-function id)))))
 
 ;;;###autoload
 (defun orgwise-action-edit-note (&optional hl)
@@ -369,31 +354,15 @@ with a newline, insert one before TEXT.  When a buffer is already
 visiting FILE, save it iff `orgwise-save-notes' is non-nil.
 Return FILE."
   (make-directory (file-name-directory file) t)
-  (let ((visiting (find-buffer-visiting file)))
-    (if visiting
-        (with-current-buffer visiting
-          (save-excursion
-            (save-restriction
-              (widen)
-              (goto-char (point-max))
-              (when (and ensure-newline
-                         (not (bobp))
-                         (not (eq (char-before) ?\n)))
-                (insert "\n"))
-              (insert text)
-              (when orgwise-save-notes
-                (save-buffer)))))
-      (with-temp-buffer
-        (when (file-exists-p file)
-          (insert-file-contents file)
-          (goto-char (point-max))
-          (when (and ensure-newline
-                     (not (bobp))
-                     (not (eq (char-before) ?\n)))
-            (insert "\n")))
-        (insert text)
-        (let ((coding-system-for-write 'utf-8-unix))
-          (write-region (point-min) (point-max) file nil 'silent)))))
+  (orgwise--edit-file
+   file
+   (lambda ()
+     (goto-char (point-max))
+     (when (and ensure-newline
+                (not (bobp))
+                (not (eq (char-before) ?\n)))
+       (insert "\n"))
+     (insert text)))
   file)
 
 (defun orgwise--default-todo-file ()
@@ -602,6 +571,48 @@ active in its Schedule."
     (orgwise--refresh-view-buffer buf id)
     result))
 
+(defun orgwise--file-org-title (file)
+  "Return the trimmed `#+title:' value of Org FILE, or nil."
+  (let ((extract
+         (lambda ()
+           (save-excursion
+             (save-restriction
+               (save-match-data
+                 (widen)
+                 (goto-char (point-min))
+                 (let ((case-fold-search t))
+                   (when (re-search-forward "^[ \t]*#\\+title:[ \t]*\\(.+\\)$" nil t)
+                     (let ((title (string-trim (match-string-no-properties 1))))
+                       (unless (string-empty-p title)
+                         title)))))))))
+        (visiting (and file (find-buffer-visiting file))))
+    (cond
+     (visiting
+      (with-current-buffer visiting
+        (funcall extract)))
+     ((and file (file-readable-p file))
+      (with-temp-buffer
+        (insert-file-contents file)
+        (funcall extract))))))
+
+(defun orgwise--promote-target-refs (backend dest)
+  "Return candidate promotion target refs matching DEST under BACKEND.
+Includes both filename-based refs (recorded by `orgwise-promote-append'
+and plain-Org `orgwise-promote') and title-based refs (recorded by
+`org-roam' and `denote' `orgwise-promote')."
+  (let* ((filename (file-name-nondirectory dest))
+         (title (orgwise--file-org-title dest))
+         (refs (list (format "%s:%s" backend filename)
+                     (format "plain:%s" filename)
+                     (format "roam:%s" filename)
+                     (format "denote:%s" filename))))
+    (when title
+      (setq refs (append refs
+                         (list (format "roam:%s" title)
+                               (format "denote:%s" title)
+                               (format "%s:%s" backend title)))))
+    (delete-dups refs)))
+
 ;;;###autoload
 (defun orgwise-promote-append (&optional hl target-file)
   "Append highlight HL into an existing permanent note TARGET-FILE.
@@ -628,11 +639,14 @@ path-free `promote' Journal Event."
          (target-ref (format "%s:%s" backend (file-name-nondirectory dest)))
          (promoted (if id
                        (progn
-                         (orgwise--ensure)
+                         (orgwise--sync-journal)
                          (plist-get (orgwise--public id) :promoted-to))
-                     (plist-get target :promoted-to))))
-    (when (member target-ref promoted)
-      (user-error "Orgwise: highlight is already promoted to %s" target-ref))
+                     (plist-get target :promoted-to)))
+         (existing-ref
+          (cl-find-if (lambda (ref) (member ref promoted))
+                      (orgwise--promote-target-refs backend dest))))
+    (when existing-ref
+      (user-error "Orgwise: highlight is already promoted to %s" existing-ref))
     (let* ((source-id (orgwise--ensure-source-id target))
            (backlink (orgwise--promote-backlink target source-id))
            (body (orgwise--promote-format-body target backlink)))

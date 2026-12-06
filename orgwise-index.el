@@ -418,32 +418,33 @@ FILE is the absolute path those highlights were read from."
         (push hl out)))
     (nreverse out)))
 
+(defun orgwise--follow-id-chain (start step-fn)
+  "Follow a chain of ids from START using STEP-FN with cycle detection.
+STEP-FN takes the current id and returns the next id, or nil to stop."
+  (let ((cur start)
+        (seen (make-hash-table :test #'equal))
+        next)
+    (while (and (not (gethash cur seen))
+                (setq next (funcall step-fn cur)))
+      (puthash cur t seen)
+      (setq cur next))
+    cur))
+
 (defun orgwise--resolve-alias (hash)
   "Return the canonical highlight id for aliased content HASH, or nil.
 Follows transitive alias chains with cycle detection."
   (when (and hash (gethash hash orgwise--aliases))
-    (let ((cur hash)
-          (seen (make-hash-table :test #'equal))
-          next)
-      (while (and (not (gethash cur seen))
-                  (setq next (gethash cur orgwise--aliases)))
-        (puthash cur t seen)
-        (setq cur next))
-      cur)))
+    (orgwise--follow-id-chain
+     hash (lambda (cur) (gethash cur orgwise--aliases)))))
 
 (defun orgwise--resolve-hid (id)
   "Resolve highlight ID through active aliases and relink chains.
 Guards against cycles and returns ID unchanged when unmapped."
   (when id
-    (let ((cur id)
-          (seen (make-hash-table :test #'equal))
-          next)
-      (while (and (not (gethash cur seen))
-                  (setq next (or (gethash cur orgwise--aliases)
-                                 (gethash cur orgwise--relinks))))
-        (puthash cur t seen)
-        (setq cur next))
-      cur)))
+    (orgwise--follow-id-chain
+     id (lambda (cur)
+          (or (gethash cur orgwise--aliases)
+              (gethash cur orgwise--relinks))))))
 
 (defun orgwise--earliest-date (a b)
   "Return the earlier of YYYY-MM-DD dates A and B, ignoring nils."
@@ -459,39 +460,40 @@ Guards against cycles and returns ID unchanged when unmapped."
         ((string-lessp a b) b)
         (t a)))
 
-(defun orgwise--merge-review-cards (old-card new-card)
-  "Merge review plists OLD-CARD and NEW-CARD without losing reviewed schedule."
+(defun orgwise--merge-review-schedules (old-schedule new-schedule)
+  "Merge review Schedule plists OLD-SCHEDULE and NEW-SCHEDULE.
+Preserves the more recently reviewed schedule."
   (cond
-   ((null old-card) (and new-card (copy-sequence new-card)))
-   ((null new-card) (copy-sequence old-card))
+   ((null old-schedule) (and new-schedule (copy-sequence new-schedule)))
+   ((null new-schedule) (copy-sequence old-schedule))
    (t
-    (let* ((old-last (plist-get old-card :last-review))
-           (new-last (plist-get new-card :last-review))
+    (let* ((old-last (plist-get old-schedule :last-review))
+           (new-last (plist-get new-schedule :last-review))
            (prefer-new
             (and new-last
                  (or (null old-last)
                      (string-lessp old-last new-last)
                      (and (equal old-last new-last)
-                          (> (or (plist-get new-card :repetitions) 0)
-                             (or (plist-get old-card :repetitions) 0))))))
-           (merged (copy-sequence (if prefer-new new-card old-card))))
+                          (> (or (plist-get new-schedule :repetitions) 0)
+                             (or (plist-get old-schedule :repetitions) 0))))))
+           (merged (copy-sequence (if prefer-new new-schedule old-schedule))))
       (unless (or old-last new-last)
         (setq merged (plist-put merged :due
-                                (orgwise--earliest-date (plist-get old-card :due)
-                                                        (plist-get new-card :due)))))
+                                (orgwise--earliest-date (plist-get old-schedule :due)
+                                                        (plist-get new-schedule :due)))))
       (setq merged (plist-put merged :tags
                               (orgwise--uniq
-                               (append (plist-get old-card :tags)
-                                       (plist-get new-card :tags)))))
+                               (append (plist-get old-schedule :tags)
+                                       (plist-get new-schedule :tags)))))
       (setq merged (plist-put merged :muted
-                              (or (plist-get old-card :muted)
-                                  (plist-get new-card :muted))))
+                              (or (plist-get old-schedule :muted)
+                                  (plist-get new-schedule :muted))))
       (setq merged (plist-put merged :hotd-count
-                              (+ (or (plist-get old-card :hotd-count) 0)
-                                 (or (plist-get new-card :hotd-count) 0))))
+                              (+ (or (plist-get old-schedule :hotd-count) 0)
+                                 (or (plist-get new-schedule :hotd-count) 0))))
       (setq merged (plist-put merged :last-hotd
-                              (orgwise--later-date (plist-get old-card :last-hotd)
-                                                   (plist-get new-card :last-hotd))))
+                              (orgwise--later-date (plist-get old-schedule :last-hotd)
+                                                   (plist-get new-schedule :last-hotd))))
       merged))))
 
 (defun orgwise--reconcile-aliased-highlights ()
@@ -1205,7 +1207,8 @@ A buffer already visiting FILE is edited in place and saved when
                            (not (equal before (buffer-string))))
                   (save-buffer))))))
       (with-temp-buffer
-        (insert-file-contents file)
+        (when (file-exists-p file)
+          (insert-file-contents file))
         (let ((before (buffer-string)))
           (funcall fn)
           (unless (equal before (buffer-string))
@@ -1604,12 +1607,12 @@ When FILES is nil, uses `orgwise--journal-files'."
       ('relink
        (let* ((from (orgwise--resolve-hid (plist-get event :from)))
               (to (orgwise--resolve-hid (plist-get event :to)))
-              (old-card (and from (gethash from orgwise--reviews)))
-              (new-card (and to (gethash to orgwise--reviews)))
+              (old-schedule (and from (gethash from orgwise--reviews)))
+              (new-schedule (and to (gethash to orgwise--reviews)))
               (old-promos (and from (gethash from orgwise--promotions)))
               (new-promos (and to (gethash to orgwise--promotions))))
          (when (and from to (not (equal from to)))
-           (let ((merged (orgwise--merge-review-cards old-card new-card)))
+           (let ((merged (orgwise--merge-review-schedules old-schedule new-schedule)))
              (when merged
                (puthash to merged orgwise--reviews)))
            (when (or old-promos new-promos)
@@ -1631,18 +1634,23 @@ When FILES is nil, uses `orgwise--journal-files'."
            (puthash id t orgwise--pruned))))
       ('undo nil))))
 
+(defun orgwise--load-active-aliases (events undone)
+  "Populate `orgwise--aliases' from active `alias' events in EVENTS.
+UNDONE is a hash table of undone event ids to skip."
+  (dolist (ev events)
+    (when (and (eq (plist-get ev :type) 'alias)
+               (not (gethash (plist-get ev :id) undone)))
+      (let ((hid (plist-get ev :hid))
+            (hash (plist-get ev :hash)))
+        (when (and (stringp hid) (stringp hash) (not (equal hid hash)))
+          (puthash hash hid orgwise--aliases))))))
+
 (defun orgwise--preload-aliases ()
   "Populate `orgwise--aliases' from active alias events in `events/'."
   (let* ((events (orgwise--read-all-events))
          (undone (orgwise--resolve-undone-ids events)))
     (clrhash orgwise--aliases)
-    (dolist (ev events)
-      (when (and (eq (plist-get ev :type) 'alias)
-                 (not (gethash (plist-get ev :id) undone)))
-        (let ((hid (plist-get ev :hid))
-              (hash (plist-get ev :hash)))
-          (when (and (stringp hid) (stringp hash) (not (equal hid hash)))
-            (puthash hash hid orgwise--aliases)))))))
+    (orgwise--load-active-aliases events undone)))
 
 (defun orgwise--replay-journal ()
   "Replay all per-host Journal Events into in-memory projected state."
@@ -1651,13 +1659,7 @@ When FILES is nil, uses `orgwise--journal-files'."
          (events (orgwise--read-all-events files))
          (undone (orgwise--resolve-undone-ids events)))
     (orgwise--reset-projected-state)
-    (dolist (ev events)
-      (when (and (eq (plist-get ev :type) 'alias)
-                 (not (gethash (plist-get ev :id) undone)))
-        (let ((hid (plist-get ev :hid))
-              (hash (plist-get ev :hash)))
-          (when (and (stringp hid) (stringp hash) (not (equal hid hash)))
-            (puthash hash hid orgwise--aliases)))))
+    (orgwise--load-active-aliases events undone)
     (orgwise--reconcile-aliased-highlights)
     (dolist (ev events)
       (unless (or (gethash (plist-get ev :id) undone)

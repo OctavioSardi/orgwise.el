@@ -460,6 +460,8 @@ keys are bound there too, so `g' keeps the highlight rather than
 running Evil's goto prefix."
   :group 'orgwise
   (setq-local revert-buffer-function #'orgwise-review--refresh)
+  (setq-local orgwise-refresh-view-function
+              (lambda (&optional _id) (orgwise-review--show)))
   (orgwise--enter-evil-normal-state))
 
 ;; `define-derived-mode' installs its own sparse keymap if ours was
@@ -606,7 +608,8 @@ Return nil if the source file is unavailable."
     (goto-char (point-min))))
 
 (defun orgwise-review--refresh (&rest _ignore)
-  "Rebuild the review view from the store."
+  "Sync journals and rebuild the review view from the store."
+  (orgwise--maybe-sync-before-open)
   (orgwise-review--show))
 
 (defun orgwise-review--advance ()

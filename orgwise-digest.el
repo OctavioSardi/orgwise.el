@@ -125,6 +125,7 @@ Every highlight starts unacted; scrolling or closing never silently
 grades or advances any unacted highlight's Schedule."
   :group 'orgwise
   (setq-local revert-buffer-function #'orgwise-digest--refresh)
+  (setq-local orgwise-refresh-view-function #'orgwise-digest--render)
   (setq-local orgwise-highlight-at-point-function
               #'orgwise-digest--highlight-at-point)
   (orgwise--enter-evil-normal-state))
@@ -474,7 +475,8 @@ event ids to reverse, and TARGET-ID is the card to focus on undo."
       (orgwise-review--open-session remaining scope))))
 
 (defun orgwise-digest--refresh (&rest _ignore)
-  "Rebuild the digest buffer from the store."
+  "Sync journals and rebuild the digest buffer from the store."
+  (orgwise--maybe-sync-before-open)
   (orgwise-digest--render))
 
 (defun orgwise-digest--open-session (ids &optional scope)

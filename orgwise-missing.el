@@ -216,6 +216,8 @@ via `orgwise-similarity'."
               (lambda (&rest _)
                 (orgwise--maybe-sync-before-open)
                 (orgwise-missing--render)))
+  (setq-local orgwise-refresh-view-function
+              (lambda (&optional _id) (orgwise-missing--render)))
   (orgwise--enter-evil-normal-state))
 
 (orgwise--install-evil-keys

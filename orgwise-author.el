@@ -67,12 +67,12 @@ another package (such as `org-reader') already registered `hl:'."
   "Prompt for a highlight colour or Colour Role with PROMPT and DEFAULT."
   (orgwise-read-color prompt default))
 
-(defun orgwise--hl-link-at-point (&optional pos)
-  "Return the `hl:' link plist at POS (default point), or nil.
-Matches when POS is anywhere inside the link or its trailing
-inline note.  Links inside skippable Org blocks are ignored."
-  (let ((pt (or pos (point)))
-        (in-org (derived-mode-p 'org-mode))
+(defun orgwise--find-hl-link (predicate)
+  "Return the first non-skippable `hl:' link plist matching PREDICATE, or nil.
+PREDICATE is called with each parsed link plist (including its
+`:beg' and `:note-end' bounds).  Links inside skippable Org blocks
+are ignored."
+  (let ((in-org (derived-mode-p 'org-mode))
         found)
     (save-excursion
       (save-match-data
@@ -82,14 +82,23 @@ inline note.  Links inside skippable Org blocks are ignored."
             (cond
              ((null cand)
               (goto-char (1+ (match-beginning 0))))
-             ((and (<= (plist-get cand :beg) pt)
-                   (<= pt (plist-get cand :note-end)))
+             ((funcall predicate cand)
               (unless (and in-org
                            (save-excursion
                              (goto-char (plist-get cand :beg))
                              (orgwise--in-skippable-block-p)))
                 (setq found cand))))))))
     found))
+
+(defun orgwise--hl-link-at-point (&optional pos)
+  "Return the `hl:' link plist at POS (default point), or nil.
+Matches when POS is anywhere inside the link or its trailing
+inline note.  Links inside skippable Org blocks are ignored."
+  (let ((pt (or pos (point))))
+    (orgwise--find-hl-link
+     (lambda (cand)
+       (and (<= (plist-get cand :beg) pt)
+            (<= pt (plist-get cand :note-end)))))))
 
 (defun orgwise--escape-highlight-body (text)
   "Return TEXT safe inside an `hl:' link description, preserving newlines."
@@ -110,26 +119,12 @@ inline note.  Links inside skippable Org blocks are ignored."
   "Return non-nil when region BEG..END overlaps any `hl:' highlight.
 Overlap includes the highlight link and its trailing `[fn:: ...]'
 inline note.  Links inside skippable Org blocks are ignored."
-  (let ((in-org (derived-mode-p 'org-mode))
-        (lo (min beg end))
-        (hi (max beg end))
-        overlap)
-    (save-excursion
-      (save-match-data
-        (goto-char (point-min))
-        (while (and (not overlap) (re-search-forward orgwise-link-re nil t))
-          (let ((cand (orgwise--link-at-match)))
-            (cond
-             ((null cand)
-              (goto-char (1+ (match-beginning 0))))
-             ((and (< lo (plist-get cand :note-end))
-                   (> hi (plist-get cand :beg)))
-              (unless (and in-org
-                           (save-excursion
-                             (goto-char (plist-get cand :beg))
-                             (orgwise--in-skippable-block-p)))
-                (setq overlap cand))))))))
-    overlap))
+  (let ((lo (min beg end))
+        (hi (max beg end)))
+    (orgwise--find-hl-link
+     (lambda (cand)
+       (and (< lo (plist-get cand :note-end))
+            (> hi (plist-get cand :beg)))))))
 
 ;;; Native Org authoring commands
 

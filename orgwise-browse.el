@@ -146,6 +146,8 @@ filter the list.  \\[orgwise-browse-clear-filters] clears filters.
               (lambda (&rest _)
                 (orgwise--maybe-sync-before-open)
                 (orgwise-browse--refresh)))
+  (setq-local orgwise-refresh-view-function
+              (lambda (&optional _id) (orgwise-browse--refresh)))
   (add-hook 'post-command-hook #'orgwise-browse--update-preview nil t)
   (add-hook 'kill-buffer-hook #'orgwise-browse--close-preview nil t)
   (tabulated-list-init-header)

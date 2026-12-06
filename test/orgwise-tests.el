@@ -843,6 +843,8 @@
                                 orgwise-test-evil-insert-calls))
                         (require 'evil-snipe)
                         (require 'orgwise)
+                        (when (memq #'orgwise--apply-evil-snipe-exclusions after-load-functions)
+                          (error "after-load-functions should not be hooked when evil-snipe is pre-loaded"))
                         (dolist (mode ',read-only-modes)
                           (unless (memq mode evil-snipe-disabled-modes)
                             (error "Mode %S missing from pre-loaded evil-snipe-disabled-modes: %S"
@@ -939,6 +941,8 @@
                      `(progn
                         (require 'orgwise)
                         (require 'evil-snipe)
+                        (when (memq #'orgwise--apply-evil-snipe-exclusions after-load-functions)
+                          (error "after-load-functions should self-remove after evil-snipe loads"))
                         (dolist (mode ',read-only-modes)
                           (unless (memq mode evil-snipe-disabled-modes)
                             (error "Mode %S missing after late evil-snipe load: %S"
@@ -4685,6 +4689,120 @@
               (string-trim (match-string 1))))))
     (should (equal orgwise-version "0.2.1"))
     (should (equal header-version orgwise-version))))
+
+(ert-deftest orgwise-review-and-digest-revert-syncs-remote-journal ()
+  "Reverting Review or Digest picks up mid-session remote Journal Events."
+  (orgwise-with-temp-home
+    (let ((orgwise-sync-before-open nil))
+      (orgwise-test-write "sync.org" "#+title: Sync\n\n[[hl:yellow][mid-session highlight]]\n")
+      (orgwise-index t)
+      (let* ((hl (orgwise-test-find "mid-session highlight"))
+             (id (plist-get hl :id))
+             (events-dir (file-name-directory (orgwise-host-journal-file "local"))))
+        (make-directory events-dir t)
+        ;; 1. Single-Card Review revert-buffer picks up remote tag-add.
+        (orgwise-review)
+        (unwind-protect
+            (with-current-buffer "*orgwise-review*"
+              (should-not (string-match-p "synced-review" (buffer-string)))
+              (let ((coding-system-for-write 'utf-8-unix))
+                (write-region
+                 (concat (prin1-to-string
+                          (list :v 1 :id "remote-a:1" :ts "2026-06-01T10:00:00Z"
+                                :host "remote-a" :seq 1 :type 'tag-add
+                                :hid id :tag "synced-review"))
+                         "\n")
+                 nil (orgwise-host-journal-file "remote-a") nil 'silent))
+              (revert-buffer nil t)
+              (should (equal orgwise-review--queue (list id)))
+              (should (string-match-p "synced-review" (buffer-string))))
+          (when-let ((buf (get-buffer "*orgwise-review*")))
+            (kill-buffer buf)))
+        ;; 2. Daily Digest revert-buffer picks up remote tag-add.
+        (orgwise-digest)
+        (unwind-protect
+            (with-current-buffer "*orgwise-digest*"
+              (should-not (string-match-p "synced-digest" (buffer-string)))
+              (let ((coding-system-for-write 'utf-8-unix))
+                (write-region
+                 (concat (prin1-to-string
+                          (list :v 1 :id "remote-b:1" :ts "2026-06-01T10:05:00Z"
+                                :host "remote-b" :seq 1 :type 'tag-add
+                                :hid id :tag "synced-digest"))
+                         "\n")
+                 nil (orgwise-host-journal-file "remote-b") nil 'silent))
+              (revert-buffer nil t)
+              (should (equal orgwise-digest--ids (list id)))
+              (should (string-match-p "synced-digest" (buffer-string))))
+          (when-let ((buf (get-buffer "*orgwise-digest*")))
+            (kill-buffer buf)))))))
+
+(ert-deftest orgwise-promote-append-detects-remote-and-roam-denote-duplicates ()
+  "Refuse `orgwise-promote-append' after remote promote or roam/denote promote."
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "promo-dup.org"
+     "#+title: Promo Dup\n\n* Section\n[[hl:yellow][Sync-aware promotion]]\n")
+    (orgwise-index t)
+    (let* ((hl (orgwise-test-find "Sync-aware promotion"))
+           (id (plist-get hl :id))
+           (notes-dir (expand-file-name "permanent" org-directory))
+           (remote-moc (expand-file-name "remote-moc.org" notes-dir))
+           (roam-file (expand-file-name "20260601120000-roam-note.org" notes-dir))
+           (denote-file (expand-file-name "20260601T120000--denote-note.org" notes-dir))
+           (orgwise-promote-directory notes-dir)
+           (orgwise-promote-ensure-source-id nil))
+      (make-directory notes-dir t)
+      (make-directory (file-name-directory (orgwise-host-journal-file "local")) t)
+      ;; 1. Mid-session remote promotion is synced and refused.
+      (with-temp-file remote-moc (insert "#+title: Remote MOC\n"))
+      (let ((coding-system-for-write 'utf-8-unix))
+        (write-region
+         (concat (prin1-to-string
+                  (list :v 1 :id "remote-p:1" :ts "2026-06-01T11:00:00Z"
+                        :host "remote-p" :seq 1 :type 'promote
+                        :hid id :target "plain:remote-moc.org"))
+                 "\n")
+         nil (orgwise-host-journal-file "remote-p") nil 'silent))
+      (let ((orgwise-promote-backend 'plain)
+            (before (with-temp-buffer
+                      (insert-file-contents remote-moc)
+                      (buffer-string))))
+        (should-error (orgwise-promote-append hl remote-moc) :type 'user-error)
+        (should (equal before (with-temp-buffer
+                                (insert-file-contents remote-moc)
+                                (buffer-string)))))
+      ;; 2. org-roam promote (records "roam:<title>") -> promote-append is refused.
+      (let ((orgwise-promote-backend 'org-roam))
+        (cl-letf (((symbol-function 'org-roam-node-create)
+                   (lambda (&rest args) (plist-get args :title)))
+                  ((symbol-function 'org-roam-capture-)
+                   (lambda (&rest _args)
+                     (with-temp-file roam-file
+                       (insert "#+title: Roam Note\n\nBody\n")))))
+          (orgwise-promote hl "Roam Note")
+          (let ((before (with-temp-buffer
+                          (insert-file-contents roam-file)
+                          (buffer-string))))
+            (should-error (orgwise-promote-append hl roam-file) :type 'user-error)
+            (should (equal before (with-temp-buffer
+                                    (insert-file-contents roam-file)
+                                    (buffer-string)))))))
+      ;; 3. denote promote (records "denote:<title>") -> promote-append is refused.
+      (let ((orgwise-promote-backend 'denote))
+        (cl-letf (((symbol-function 'denote)
+                   (lambda (title _tags)
+                     (with-temp-file denote-file
+                       (insert (format "#+title: %s\n\n" title)))
+                     denote-file)))
+          (orgwise-promote hl "Denote Note")
+          (let ((before (with-temp-buffer
+                          (insert-file-contents denote-file)
+                          (buffer-string))))
+            (should-error (orgwise-promote-append hl denote-file) :type 'user-error)
+            (should (equal before (with-temp-buffer
+                                    (insert-file-contents denote-file)
+                                    (buffer-string))))))))))
 
 (provide 'orgwise-tests)
 ;;; orgwise-tests.el ends here
