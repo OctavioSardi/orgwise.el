@@ -2847,5 +2847,402 @@
               (kill-buffer output-buf))))
       (delete-directory tmp t))))
 
+(defun orgwise-test--transient-command (key)
+  "Return the command registered for KEY in `orgwise-act' transient groups."
+  (cl-some (lambda (group)
+             (cl-some (lambda (item)
+                        (when (and (listp item) (equal (car item) key))
+                          (nth 2 item)))
+                      (cdr (append group nil))))
+           (orgwise--action-transient-groups)))
+
+(ert-deftest orgwise-act-transient-interactive-dispatch-test ()
+  "Transient dispatch runs interactive prompts/confirmations; programmatic stays silent."
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "dispatch.org"
+     (concat "#+title: Dispatch Source\n"
+             "#+author: A. Author\n\n"
+             "* Topic\n"
+             "[[hl:yellow][Interactive dispatch highlight]]\n"))
+    (orgwise-index)
+    (let* ((notes-dir (expand-file-name "permanent" org-directory))
+           (todo-file (expand-file-name "todo.org" org-directory))
+           (existing-note (expand-file-name "existing.org" notes-dir))
+           (orgwise-promote-backend 'plain)
+           (orgwise-promote-directory notes-dir)
+           (orgwise-promote-ensure-source-id nil)
+           (orgwise-todo-file todo-file)
+           (orgwise-capture-template nil)
+           (kill-ring nil)
+           (messages nil)
+           (prompted-format nil)
+           (prompted-title nil))
+      (make-directory notes-dir t)
+      (with-temp-file existing-note
+        (insert "#+title: Existing Note\n"))
+      (orgwise-review)
+      (unwind-protect
+          (with-current-buffer "*orgwise-review*"
+            (cl-letf (((symbol-function 'completing-read)
+                       (lambda (prompt &rest _args)
+                         (setq prompted-format prompt)
+                         "markdown"))
+                      ((symbol-function 'read-string)
+                       (lambda (prompt &rest _args)
+                         (setq prompted-title prompt)
+                         "Prompted Title"))
+                      ((symbol-function 'read-file-name)
+                       (lambda (&rest _args) existing-note))
+                      ((symbol-function 'message)
+                       (lambda (fmt &rest args)
+                         (push (apply #'format fmt args) messages))))
+              ;; 1. Copy quote + citation prompts for format and confirms.
+              (call-interactively (orgwise-test--transient-command "c"))
+              (should prompted-format)
+              (should (string-match-p "^> Interactive dispatch highlight" (car kill-ring)))
+              (should (cl-some (lambda (m) (string-match-p "copied markdown citation" m))
+                               messages))
+              ;; 2. Promote prompts for note title and confirms.
+              (setq messages nil)
+              (call-interactively (orgwise-test--transient-command "p"))
+              (should prompted-title)
+              (should (file-exists-p (expand-file-name "prompted-title.org" notes-dir)))
+              (should (cl-some (lambda (m) (string-match-p "promoted to" m))
+                               messages))
+              ;; 3. Capture TODO confirms in echo area.
+              (setq messages nil)
+              (call-interactively (orgwise-test--transient-command "t"))
+              (should (file-exists-p todo-file))
+              (should (cl-some (lambda (m) (string-match-p "added TODO" m))
+                               messages))
+              ;; 4. Promote (append) confirms in echo area.
+              (setq messages nil)
+              (call-interactively (orgwise-test--transient-command "a"))
+              (should (cl-some (lambda (m) (string-match-p "appended highlight" m))
+                               messages))
+              ;; 5. Custom non-interactive action still works via Transient.
+              (let* ((custom-seen nil)
+                     (orgwise-actions
+                      (append orgwise-actions
+                              (list (list "k" "Custom"
+                                          (lambda (hl)
+                                            (setq custom-seen (plist-get hl :text)))
+                                          "Custom")))))
+                (call-interactively (orgwise-test--transient-command "k"))
+                (should (equal custom-seen "Interactive dispatch highlight")))
+              ;; 6. Programmatic calls remain non-interactive (no prompts/messages).
+              (setq prompted-format nil prompted-title nil messages nil)
+              (let ((hl (orgwise-highlight-at-point)))
+                (orgwise-copy-citation hl 'plain)
+                (should-not prompted-format)
+                (should-not messages)
+                (orgwise-promote hl "Direct Programmatic Note")
+                (should-not prompted-title)
+                (should-not messages))))
+        (when (get-buffer "*orgwise-review*")
+          (kill-buffer "*orgwise-review*"))))))
+
+(ert-deftest orgwise-act-refreshes-originating-views-test ()
+  "Edit and promotion actions via `orgwise-act' refresh all four Orgwise views."
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "views.org"
+     "#+title: Views Source\n\n* Section\n[[hl:yellow][Refreshable highlight]]\n")
+    (orgwise-index)
+    (let* ((hl (orgwise-test-find "Refreshable highlight"))
+           (skey (plist-get hl :source-key))
+           (notes-dir (expand-file-name "permanent" org-directory))
+           (orgwise-promote-backend 'plain)
+           (orgwise-promote-directory notes-dir)
+           (orgwise-promote-ensure-source-id nil)
+           (orgwise-browse-preview t))
+      (make-directory notes-dir t)
+      (cl-labels
+          ((make-moc (name)
+             (let ((f (expand-file-name name notes-dir)))
+               (with-temp-file f (insert (format "#+title: %s\n" name)))
+               f))
+           (commit-note (text)
+             (with-current-buffer "*orgwise-note*"
+               (erase-buffer)
+               (insert text)
+               (orgwise-note-edit-commit))))
+        ;; 1. Single-Card Review
+        (orgwise-review)
+        (unwind-protect
+            (with-current-buffer "*orgwise-review*"
+              (let ((moc (make-moc "review-moc.org")))
+                (cl-letf (((symbol-function 'orgwise-read-color)
+                           (lambda (&rest _) "green"))
+                          ((symbol-function 'read-string)
+                           (lambda (&rest _) "Review Promo"))
+                          ((symbol-function 'read-file-name)
+                           (lambda (&rest _) moc)))
+                  (call-interactively (orgwise-test--transient-command "r"))
+                  (should (string-match-p (regexp-quote (orgwise-color-display-label "green"))
+                                          (buffer-string)))
+                  (call-interactively (orgwise-test--transient-command "n"))
+                  (commit-note "Review updated note")
+                  (should (string-match-p "Review updated note" (buffer-string)))
+                  (call-interactively (orgwise-test--transient-command "p"))
+                  (should (string-match-p "plain:review-promo\\.org" (buffer-string)))
+                  (call-interactively (orgwise-test--transient-command "a"))
+                  (should (string-match-p "plain:review-moc\\.org" (buffer-string))))))
+          (when (get-buffer "*orgwise-review*")
+            (kill-buffer "*orgwise-review*")))
+        ;; 2. Daily Digest
+        (orgwise-digest)
+        (unwind-protect
+            (with-current-buffer "*orgwise-digest*"
+              (let ((moc (make-moc "digest-moc.org")))
+                (cl-letf (((symbol-function 'orgwise-read-color)
+                           (lambda (&rest _) "blue"))
+                          ((symbol-function 'read-string)
+                           (lambda (&rest _) "Digest Promo"))
+                          ((symbol-function 'read-file-name)
+                           (lambda (&rest _) moc)))
+                  (call-interactively (orgwise-test--transient-command "r"))
+                  (should (string-match-p (regexp-quote (orgwise-color-display-label "blue"))
+                                          (buffer-string)))
+                  (call-interactively (orgwise-test--transient-command "n"))
+                  (commit-note "Digest updated note")
+                  (should (string-match-p "Digest updated note" (buffer-string)))
+                  (call-interactively (orgwise-test--transient-command "p"))
+                  (should (string-match-p "plain:digest-promo\\.org" (buffer-string)))
+                  (call-interactively (orgwise-test--transient-command "a"))
+                  (should (string-match-p "plain:digest-moc\\.org" (buffer-string))))))
+          (when (get-buffer "*orgwise-digest*")
+            (kill-buffer "*orgwise-digest*")))
+        ;; 3. Browse (with preview pane)
+        (orgwise-browse)
+        (unwind-protect
+            (with-current-buffer "*orgwise-browse*"
+              (let ((moc (make-moc "browse-moc.org")))
+                (cl-letf (((symbol-function 'orgwise-read-color)
+                           (lambda (&rest _) "purple"))
+                          ((symbol-function 'read-string)
+                           (lambda (&rest _) "Browse Promo"))
+                          ((symbol-function 'read-file-name)
+                           (lambda (&rest _) moc)))
+                  (call-interactively (orgwise-test--transient-command "r"))
+                  (should (string-match-p "purple\\|Question" (buffer-string)))
+                  (call-interactively (orgwise-test--transient-command "n"))
+                  (commit-note "Browse updated note")
+                  (should (string-match-p
+                           "Browse updated note"
+                           (with-current-buffer orgwise-browse-preview-buffer
+                             (buffer-string))))
+                  (call-interactively (orgwise-test--transient-command "p"))
+                  (should (string-match-p
+                           "plain:browse-promo\\.org"
+                           (with-current-buffer orgwise-browse-preview-buffer
+                             (buffer-string))))
+                  (call-interactively (orgwise-test--transient-command "a"))
+                  (should (string-match-p
+                           "plain:browse-moc\\.org"
+                           (with-current-buffer orgwise-browse-preview-buffer
+                             (buffer-string)))))))
+          (when (get-buffer "*orgwise-browse*")
+            (kill-buffer "*orgwise-browse*"))
+          (when (get-buffer orgwise-browse-preview-buffer)
+            (kill-buffer orgwise-browse-preview-buffer)))
+        ;; 4. Source Reading View
+        (let ((src-buf (orgwise-source-view skey)))
+          (unwind-protect
+              (with-current-buffer src-buf
+                (orgwise-source-view-next)
+                (let ((moc (make-moc "source-moc.org")))
+                  (cl-letf (((symbol-function 'orgwise-read-color)
+                             (lambda (&rest _) "orange"))
+                            ((symbol-function 'read-string)
+                             (lambda (&rest _) "Source Promo"))
+                            ((symbol-function 'read-file-name)
+                             (lambda (&rest _) moc)))
+                    (call-interactively (orgwise-test--transient-command "r"))
+                    (should (string-match-p (regexp-quote (orgwise-color-display-label "orange"))
+                                            (buffer-string)))
+                    (call-interactively (orgwise-test--transient-command "n"))
+                    (commit-note "Source updated note")
+                    (should (string-match-p "Source updated note" (buffer-string)))
+                    (call-interactively (orgwise-test--transient-command "p"))
+                    (should (string-match-p "plain:source-promo\\.org" (buffer-string)))
+                    (call-interactively (orgwise-test--transient-command "a"))
+                    (should (string-match-p "plain:source-moc\\.org" (buffer-string))))))
+            (when (buffer-live-p src-buf)
+              (kill-buffer src-buf))))))))
+
+(ert-deftest orgwise-promote-append-refuses-duplicate-test ()
+  "Refuse appending a highlight already promoted to the same target note."
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "dup.org"
+     "#+title: Dup Source\n\n* Section\n[[hl:yellow][Do not duplicate me]]\n")
+    (orgwise-index)
+    (let* ((hl (orgwise-test-find "Do not duplicate me"))
+           (notes-dir (expand-file-name "permanent" org-directory))
+           (moc (expand-file-name "moc.org" notes-dir))
+           (orgwise-promote-backend 'plain)
+           (orgwise-promote-directory notes-dir)
+           (orgwise-promote-ensure-source-id nil))
+      (make-directory notes-dir t)
+      (with-temp-file moc (insert "#+title: MOC\n"))
+      ;; First append succeeds.
+      (orgwise-promote-append hl moc)
+      (let ((after-first (with-temp-buffer
+                           (insert-file-contents moc)
+                           (buffer-string))))
+        ;; Second append (even with stale hl plist) signals user-error and leaves file untouched.
+        (let ((err (should-error (orgwise-promote-append hl moc) :type 'user-error)))
+          (should (string-match-p "already promoted" (error-message-string err))))
+        (should (equal after-first
+                       (with-temp-buffer
+                         (insert-file-contents moc)
+                         (buffer-string)))))
+      ;; Appending to a note created via `orgwise-promote' is also refused.
+      (let* ((created (orgwise-promote hl "Fresh Target"))
+             (before (with-temp-buffer
+                       (insert-file-contents created)
+                       (buffer-string))))
+        (should-error (orgwise-promote-append hl created) :type 'user-error)
+        (should (equal before
+                       (with-temp-buffer
+                         (insert-file-contents created)
+                         (buffer-string))))))))
+
+(ert-deftest orgwise-promote-plain-no-silent-overwrite-test ()
+  "Plain-Org `orgwise-promote' disambiguates rather than overwriting existing notes."
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "collision.org"
+     (concat "#+title: Collision Source\n\n"
+             "[[hl:yellow][First colliding idea]]\n\n"
+             "[[hl:green][Second colliding idea]]\n"))
+    (orgwise-index)
+    (let* ((hl1 (orgwise-test-find "First colliding idea"))
+           (hl2 (orgwise-test-find "Second colliding idea"))
+           (notes-dir (expand-file-name "permanent" org-directory))
+           (existing (expand-file-name "shared-title.org" notes-dir))
+           (original "#+title: Hand-written note\n\nKeep me intact.\n")
+           (orgwise-promote-backend 'plain)
+           (orgwise-promote-directory notes-dir)
+           (orgwise-promote-ensure-source-id nil))
+      (make-directory notes-dir t)
+      (with-temp-file existing (insert original))
+      (let ((first-dest (orgwise-promote hl1 "Shared Title"))
+            (second-dest (orgwise-promote hl2 "Shared Title")))
+        ;; Pre-existing note is untouched.
+        (should (equal original
+                       (with-temp-buffer
+                         (insert-file-contents existing)
+                         (buffer-string))))
+        ;; Disambiguated files are distinct and contain their highlights.
+        (should-not (equal first-dest existing))
+        (should-not (equal second-dest existing))
+        (should-not (equal first-dest second-dest))
+        (should (file-exists-p first-dest))
+        (should (file-exists-p second-dest))
+        (should (string-match-p "First colliding idea"
+                                (with-temp-buffer
+                                  (insert-file-contents first-dest)
+                                  (buffer-string))))
+        (should (string-match-p "Second colliding idea"
+                                (with-temp-buffer
+                                  (insert-file-contents second-dest)
+                                  (buffer-string))))
+        ;; Recorded promotion targets match the actual disambiguated filenames.
+        (should (member (format "plain:%s" (file-name-nondirectory first-dest))
+                        (plist-get (orgwise-test-find "First colliding idea")
+                                   :promoted-to)))
+        (should (member (format "plain:%s" (file-name-nondirectory second-dest))
+                        (plist-get (orgwise-test-find "Second colliding idea")
+                                   :promoted-to)))))))
+
+(ert-deftest orgwise-buffer-aware-promote-append-and-capture-todo-test ()
+  "Update visiting buffers in place for `orgwise-capture-todo' and `orgwise-promote-append'."
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "bufaware.org"
+     (concat "#+title: Live Buffers\n\n"
+             "[[hl:yellow][Capture buffer task]]\n\n"
+             "[[hl:green][Capture saved task]]\n"))
+    (orgwise-index)
+    (let* ((hl1 (orgwise-test-find "Capture buffer task"))
+           (hl2 (orgwise-test-find "Capture saved task"))
+           (todo-file (expand-file-name "todo.org" org-directory))
+           (notes-dir (expand-file-name "permanent" org-directory))
+           (moc-file (expand-file-name "moc.org" notes-dir))
+           (orgwise-todo-file todo-file)
+           (orgwise-capture-template nil)
+           (orgwise-promote-backend 'plain)
+           (orgwise-promote-directory notes-dir)
+           (orgwise-promote-ensure-source-id nil))
+      (make-directory notes-dir t)
+      (with-temp-file todo-file (insert "#+title: Tasks\n"))
+      (with-temp-file moc-file (insert "#+title: MOC\n"))
+      ;; 1. `orgwise-capture-todo' with open todo.org buffer.
+      (let ((todo-buf (find-file-noselect todo-file)))
+        (unwind-protect
+            (progn
+              (with-current-buffer todo-buf
+                (goto-char (point-max))
+                (insert "* Existing unsaved task\n"))
+              ;; When orgwise-save-notes is nil, update buffer only.
+              (let ((orgwise-save-notes nil))
+                (orgwise-capture-todo hl1))
+              (with-current-buffer todo-buf
+                (should (buffer-modified-p))
+                (should (string-match-p "Existing unsaved task" (buffer-string)))
+                (should (string-match-p "^\\* TODO Capture buffer task" (buffer-string))))
+              (should-not (string-match-p "Capture buffer task"
+                                          (with-temp-buffer
+                                            (insert-file-contents todo-file)
+                                            (buffer-string))))
+              ;; When orgwise-save-notes is t, update buffer and save to disk.
+              (let ((orgwise-save-notes t))
+                (orgwise-capture-todo hl2))
+              (with-current-buffer todo-buf
+                (should-not (buffer-modified-p))
+                (should (string-match-p "^\\* TODO Capture saved task" (buffer-string))))
+              (should (string-match-p "^\\* TODO Capture saved task"
+                                      (with-temp-buffer
+                                        (insert-file-contents todo-file)
+                                        (buffer-string)))))
+          (when (buffer-live-p todo-buf)
+            (with-current-buffer todo-buf (set-buffer-modified-p nil))
+            (kill-buffer todo-buf))))
+      ;; 2. `orgwise-promote-append' with open permanent note buffer.
+      (let ((moc-buf (find-file-noselect moc-file)))
+        (unwind-protect
+            (progn
+              (with-current-buffer moc-buf
+                (goto-char (point-max))
+                (insert "Unsaved draft line\n"))
+              ;; When orgwise-save-notes is nil, update buffer only.
+              (let ((orgwise-save-notes nil))
+                (orgwise-promote-append hl1 moc-file))
+              (with-current-buffer moc-buf
+                (should (buffer-modified-p))
+                (should (string-match-p "Unsaved draft line" (buffer-string)))
+                (should (string-match-p "Capture buffer task" (buffer-string))))
+              (should-not (string-match-p "Capture buffer task"
+                                          (with-temp-buffer
+                                            (insert-file-contents moc-file)
+                                            (buffer-string))))
+              ;; When orgwise-save-notes is t, update buffer and save to disk.
+              (let ((orgwise-save-notes t))
+                (orgwise-promote-append hl2 moc-file))
+              (with-current-buffer moc-buf
+                (should-not (buffer-modified-p))
+                (should (string-match-p "Capture saved task" (buffer-string))))
+              (let ((disk (with-temp-buffer
+                            (insert-file-contents moc-file)
+                            (buffer-string))))
+                (should (string-match-p "Unsaved draft line" disk))
+                (should (string-match-p "Capture saved task" disk))))
+          (when (buffer-live-p moc-buf)
+            (with-current-buffer moc-buf (set-buffer-modified-p nil))
+            (kill-buffer moc-buf)))))))
+
 (provide 'orgwise-tests)
 ;;; orgwise-tests.el ends here
