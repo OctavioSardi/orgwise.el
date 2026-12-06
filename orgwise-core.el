@@ -23,7 +23,7 @@
   :prefix "orgwise-"
   :link '(url-link "https://github.com/OctavioSardi/orgwise.el"))
 
-(defconst orgwise-version "0.1.0"
+(defconst orgwise-version "0.2.1"
   "Installed version of Orgwise.")
 
 (defcustom orgwise-directory nil
