@@ -5,7 +5,7 @@
 ;; Author: Octavio Sardi
 ;; Maintainer: Octavio Sardi
 ;; URL: https://github.com/OctavioSardi/orgwise.el
-;; Version: 0.1.0
+;; Version: 0.2.1
 ;; Package-Requires: ((emacs "29.1") (org "9.6"))
 ;; Keywords: outlines, wp
 ;; SPDX-License-Identifier: MIT

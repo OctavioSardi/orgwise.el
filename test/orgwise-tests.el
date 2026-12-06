@@ -4674,5 +4674,17 @@
         (should hl)
         (should (equal (plist-get hl :note) "Check a b Follow up"))))))
 
+(ert-deftest orgwise-version-metadata-matches-package-header ()
+  "Package header `Version:' in orgwise.el and `orgwise-version' report 0.2.1."
+  (let* ((main-file (expand-file-name "orgwise.el" orgwise-test-root))
+         (header-version
+          (with-temp-buffer
+            (insert-file-contents main-file)
+            (goto-char (point-min))
+            (when (re-search-forward "^;; Version: \\(.+\\)$" nil t)
+              (string-trim (match-string 1))))))
+    (should (equal orgwise-version "0.2.1"))
+    (should (equal header-version orgwise-version))))
+
 (provide 'orgwise-tests)
 ;;; orgwise-tests.el ends here
