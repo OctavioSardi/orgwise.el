@@ -780,10 +780,10 @@
 (ert-deftest orgwise-evil-byte-compiled-modes ()
   (let* ((tmp (make-temp-file "orgwise-elc-test" t))
          (emacs (expand-file-name invocation-name invocation-directory))
-         (files '("orgwise.el" "orgwise-parse.el" "orgwise-index.el"
-                  "orgwise-author.el" "orgwise-review.el" "orgwise-digest.el"
-                  "orgwise-browse.el" "orgwise-missing.el" "orgwise-actions.el"
-                  "orgwise-sources.el" "orgwise-import.el")))
+         (files '("orgwise.el" "orgwise-core.el" "orgwise-parse.el"
+                  "orgwise-index.el" "orgwise-author.el" "orgwise-review.el"
+                  "orgwise-digest.el" "orgwise-browse.el" "orgwise-missing.el"
+                  "orgwise-actions.el" "orgwise-sources.el" "orgwise-import.el")))
     (unwind-protect
         (progn
           (dolist (f files)
@@ -1779,47 +1779,48 @@
 
 (ert-deftest orgwise-sources-list-groups-by-source-key ()
   (orgwise-with-temp-home
-    (orgwise-test-write
-     "readings.org"
-     (concat
-      "#+title: Shared Readings\n\n"
-      "* First Article\n"
-      ":PROPERTIES:\n"
-      ":URL: https://example.com/first\n"
-      ":AUTHOR: Alice\n"
-      ":SITE: Example\n"
-      ":END:\n"
-      "Paragraph one [[hl:yellow][First passage]]\n"
-      "Paragraph two [[hl:green][Second passage]][fn:: Key insight]\n\n"
-      "* Second Article\n"
-      ":PROPERTIES:\n"
-      ":URL: https://example.com/second\n"
-      ":AUTHOR: Bob\n"
-      ":END:\n"
-      "Only [[hl:blue][Other passage]]\n"))
-    (orgwise-index)
-    (let* ((sources (orgwise-sources-list "2026-12-05"))
-           (s1 (cl-find "https://example.com/first" sources
-                        :key (lambda (s) (plist-get s :source-key))
-                        :test #'equal))
-           (s2 (cl-find "https://example.com/second" sources
-                        :key (lambda (s) (plist-get s :source-key))
-                        :test #'equal)))
-      (should (= (length sources) 2))
-      (should s1)
-      (should s2)
-      (should (equal (plist-get s1 :title) "First Article"))
-      (should (equal (plist-get s1 :author) "Alice"))
-      (should (equal (plist-get s1 :site) "Example"))
-      (should (equal (plist-get s1 :source-url) "https://example.com/first"))
-      (should (= (plist-get s1 :count) 2))
-      (should (= (plist-get s1 :due) 2))
-      (should (eq (plist-get s1 :tuning) 'normal))
-      (should (equal (mapcar (lambda (h) (plist-get h :text))
-                             (plist-get s1 :highlights))
-                     '("First passage" "Second passage")))
-      (should (equal (plist-get s2 :title) "Second Article"))
-      (should (= (plist-get s2 :count) 1)))))
+    (let ((orgwise-now-function (lambda () (encode-time 0 0 12 5 12 2026 t))))
+      (orgwise-test-write
+       "readings.org"
+       (concat
+        "#+title: Shared Readings\n\n"
+        "* First Article\n"
+        ":PROPERTIES:\n"
+        ":URL: https://example.com/first\n"
+        ":AUTHOR: Alice\n"
+        ":SITE: Example\n"
+        ":END:\n"
+        "Paragraph one [[hl:yellow][First passage]]\n"
+        "Paragraph two [[hl:green][Second passage]][fn:: Key insight]\n\n"
+        "* Second Article\n"
+        ":PROPERTIES:\n"
+        ":URL: https://example.com/second\n"
+        ":AUTHOR: Bob\n"
+        ":END:\n"
+        "Only [[hl:blue][Other passage]]\n"))
+      (orgwise-index)
+      (let* ((sources (orgwise-sources-list "2026-12-05"))
+             (s1 (cl-find "https://example.com/first" sources
+                          :key (lambda (s) (plist-get s :source-key))
+                          :test #'equal))
+             (s2 (cl-find "https://example.com/second" sources
+                          :key (lambda (s) (plist-get s :source-key))
+                          :test #'equal)))
+        (should (= (length sources) 2))
+        (should s1)
+        (should s2)
+        (should (equal (plist-get s1 :title) "First Article"))
+        (should (equal (plist-get s1 :author) "Alice"))
+        (should (equal (plist-get s1 :site) "Example"))
+        (should (equal (plist-get s1 :source-url) "https://example.com/first"))
+        (should (= (plist-get s1 :count) 2))
+        (should (= (plist-get s1 :due) 2))
+        (should (eq (plist-get s1 :tuning) 'normal))
+        (should (equal (mapcar (lambda (h) (plist-get h :text))
+                               (plist-get s1 :highlights))
+                       '("First passage" "Second passage")))
+        (should (equal (plist-get s2 :title) "Second Article"))
+        (should (= (plist-get s2 :count) 1))))))
 
 (ert-deftest orgwise-sources-buffer-and-tuning-persistence ()
   (orgwise-with-temp-home
@@ -2710,6 +2711,141 @@
     ;; Every group parses cleanly as Transient children.
     (should (= (length (transient-parse-suffixes 'orgwise-act groups))
                (length groups)))))
+
+(ert-deftest orgwise-autoload-smoke-test ()
+  "Autoloaded entry points from every submodule work without loading `orgwise'."
+  (let* ((tmp (make-temp-file "orgwise-autoload-test" t))
+         (src-dir (expand-file-name "src" tmp))
+         (org-dir (expand-file-name "org" tmp))
+         (emacs-dir (expand-file-name "emacs" tmp))
+         (autoloads-file (expand-file-name "orgwise-autoloads.el" src-dir))
+         (kindle-fixture (orgwise-test-fixture "My Clippings.txt"))
+         (koreader-fixture (orgwise-test-fixture "koreader.json"))
+         (emacs (expand-file-name invocation-name invocation-directory))
+         (el-files (directory-files orgwise-test-root nil
+                                    "\\`orgwise\\(?:-.*\\)?\\.el\\'")))
+    (unwind-protect
+        (progn
+          (make-directory src-dir t)
+          (make-directory org-dir t)
+          (make-directory emacs-dir t)
+          (dolist (f el-files)
+            (copy-file (expand-file-name f orgwise-test-root)
+                       (expand-file-name f src-dir)))
+          (with-temp-file (expand-file-name "sample.org" org-dir)
+            (insert "#+title: Autoload Smoke\n\n"
+                    "* Sample Source\n"
+                    ":PROPERTIES:\n"
+                    ":URL: https://example.com/autoload-smoke\n"
+                    ":END:\n"
+                    "Passage [[hl:green][Autoload smoke highlight]][fn:: Smoke note]\n"))
+          ;; Generate autoloads in a clean batch process.
+          (let ((gen-status
+                 (call-process
+                  emacs nil nil nil
+                  "-Q" "--batch"
+                  "--eval"
+                  (prin1-to-string
+                   `(progn
+                      (require 'loaddefs-gen)
+                      (loaddefs-generate ,src-dir ,autoloads-file))))))
+            (should (= gen-status 0)))
+          ;; Run representative autoloaded entry points from every submodule
+          ;; without requiring the umbrella `orgwise' feature.
+          (let* ((script
+                  (prin1-to-string
+                   `(progn
+                      (setq org-directory ,org-dir
+                            user-emacs-directory ,emacs-dir)
+                      (load ,autoloads-file nil t)
+                      (when (featurep 'orgwise)
+                        (error "Umbrella orgwise feature should not be loaded before calls"))
+                      ;; 1. Indexing (orgwise-index)
+                      (let ((idx (orgwise-index)))
+                        (unless (>= (plist-get idx :highlights) 1)
+                          (error "Expected indexed highlights, got %S" idx)))
+                      ;; Verify faces and version are defined via base layer.
+                      (dolist (face '(orgwise-hl-yellow orgwise-hl-orange
+                                      orgwise-hl-green orgwise-hl-aqua
+                                      orgwise-hl-blue orgwise-hl-purple
+                                      orgwise-hl-red orgwise-title
+                                      orgwise-meta orgwise-note))
+                        (unless (facep face)
+                          (error "Face not defined under autoload: %S" face)))
+                      (unless (and (boundp 'orgwise-version)
+                                   (stringp orgwise-version))
+                        (error "orgwise-version not bound under autoload"))
+                      ;; 2. Single-Card Review (orgwise-review)
+                      (orgwise-review)
+                      (unless (get-buffer "*orgwise-review*")
+                        (error "Expected *orgwise-review* buffer"))
+                      (unless (>= (orgwise-due-count) 1)
+                        (error "Expected at least 1 due highlight"))
+                      (unless (orgwise-hotd)
+                        (error "Expected orgwise-hotd to return a highlight"))
+                      ;; 3. Daily Digest (orgwise-digest)
+                      (orgwise-digest)
+                      (unless (get-buffer "*orgwise-digest*")
+                        (error "Expected *orgwise-digest* buffer"))
+                      ;; 4. Browse & Stats (orgwise-browse)
+                      (orgwise-browse)
+                      (unless (get-buffer "*orgwise-browse*")
+                        (error "Expected *orgwise-browse* buffer"))
+                      (orgwise-stats)
+                      (unless (get-buffer "*orgwise-stats*")
+                        (error "Expected *orgwise-stats* buffer"))
+                      ;; 5. Sources (orgwise-sources)
+                      (orgwise-sources)
+                      (unless (get-buffer "*orgwise-sources*")
+                        (error "Expected *orgwise-sources* buffer"))
+                      (let* ((sources (orgwise-sources-list))
+                             (key (plist-get (car sources) :source-key)))
+                        (unless key
+                          (error "Expected a source key from orgwise-sources-list"))
+                        (orgwise-source-view key))
+                      ;; 6. Missing (orgwise-missing)
+                      (orgwise-missing)
+                      (unless (get-buffer "*orgwise-missing*")
+                        (error "Expected *orgwise-missing* buffer"))
+                      ;; 7. Synthesis Actions (orgwise-actions)
+                      (with-current-buffer "*orgwise-review*"
+                        (let ((hl (orgwise-highlight-at-point)))
+                          (unless hl
+                            (error "Expected highlight at point in *orgwise-review*"))
+                          (let ((cit (orgwise-copy-citation hl 'markdown)))
+                            (unless (and (stringp cit)
+                                         (string-match-p "Autoload smoke highlight" cit))
+                              (error "Unexpected citation: %S" cit)))))
+                      (autoload-do-load (symbol-function 'orgwise-act) 'orgwise-act)
+                      (unless (commandp 'orgwise-act)
+                        (error "orgwise-act failed to autoload as command"))
+                      ;; 8. Highlight authoring (orgwise-author)
+                      (with-temp-buffer
+                        (org-mode)
+                        (insert "Authoring smoke target")
+                        (orgwise-highlight-region (point-min) (point-max) "green")
+                        (unless (equal (buffer-string)
+                                       "[[hl:green][Authoring smoke target]]")
+                          (error "Unexpected authored highlight: %S" (buffer-string))))
+                      ;; 9. Kindle & KOReader import (orgwise-import)
+                      (orgwise-import-kindle ,kindle-fixture)
+                      (orgwise-import-koreader ,koreader-fixture)
+                      ;; Umbrella `orgwise' must remain unloaded throughout.
+                      (when (featurep 'orgwise)
+                        (error "Umbrella orgwise feature was unexpectedly loaded")))))
+                 (output-buf (generate-new-buffer " *orgwise-autoload-test*"))
+                 (status nil))
+            (unwind-protect
+                (progn
+                  (setq status (call-process emacs nil output-buf nil
+                                             "-Q" "--batch" "-L" src-dir
+                                             "--eval" script))
+                  (unless (= status 0)
+                    (ert-fail (format "Autoload smoke subprocess failed (%d):\n%s"
+                                      status
+                                      (with-current-buffer output-buf (buffer-string))))))
+              (kill-buffer output-buf))))
+      (delete-directory tmp t))))
 
 (provide 'orgwise-tests)
 ;;; orgwise-tests.el ends here

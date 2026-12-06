@@ -23,11 +23,7 @@
 (require 'cl-lib)
 (require 'org)
 (require 'subr-x)
-
-(defvar orgwise-color-aliases)
-(defvar orgwise-color-roles)
-(defvar orgwise-context-chars)
-(defvar orgwise-skip-archived)
+(require 'orgwise-core)
 
 (defconst orgwise-colors
   '("yellow" "orange" "green" "aqua" "blue" "purple" "red")
