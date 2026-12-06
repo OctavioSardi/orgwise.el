@@ -210,6 +210,11 @@ Press \\[orgwise-note-edit-commit] to validate and save, or
   (setq-local header-line-format
               "Orgwise Note — C-c C-c to save, C-c C-k to cancel (no blank lines or unbalanced brackets)"))
 
+(orgwise--install-evil-state-keys
+ 'orgwise-note-edit-mode 'insert orgwise-note-edit-mode-map
+ "ZZ" #'orgwise-note-edit-commit
+ "ZQ" #'orgwise-note-edit-cancel)
+
 (defun orgwise-note-edit--close ()
   "Close the popup note editor buffer and restore window configuration."
   (let ((buf (current-buffer))
@@ -258,6 +263,8 @@ the editor.  Return the popup buffer."
             orgwise-note-edit--after-save-fn after-save-fn
             orgwise-note-edit--window-config wcfg))
     (pop-to-buffer buf)
+    (goto-char (point-max))
+    (orgwise--enter-evil-insert-state)
     buf))
 
 ;;;###autoload

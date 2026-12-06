@@ -796,84 +796,171 @@
                         "-f" "batch-byte-compile"
                         (mapcar (lambda (f) (expand-file-name f tmp)) files))))
             (should (= compile-status 0)))
-          (let* ((script
-                  (prin1-to-string
-                   '(progn
-                      (defvar orgwise-test-evil-states nil)
-                      (defvar orgwise-test-evil-keys nil)
-                      (defvar orgwise-test-evil-normal-modes nil)
-                      (defmacro evil-define-key (&rest _args)
-                        (error "evil-define-key macro must not be called"))
-                      (defun evil-set-initial-state (mode state)
-                        (push (cons mode state) orgwise-test-evil-states))
-                      (defun evil-define-key* (state keymap &rest bindings)
-                        (push (list state keymap bindings) orgwise-test-evil-keys))
-                      (defun evil-normal-state (&optional _arg)
-                        (push major-mode orgwise-test-evil-normal-modes))
-                      (require 'orgwise)
-                      (dolist (mode '(orgwise-review-mode
-                                      orgwise-digest-mode
-                                      orgwise-browse-mode
-                                      orgwise-stats-mode
-                                      orgwise-missing-mode
-                                      orgwise-sources-mode
-                                      orgwise-source-view-mode))
+          (let* ((read-only-modes '(orgwise-review-mode
+                                    orgwise-digest-mode
+                                    orgwise-browse-mode
+                                    orgwise-stats-mode
+                                    orgwise-missing-mode
+                                    orgwise-sources-mode
+                                    orgwise-source-view-mode))
+                 (snipe-stub (expand-file-name "evil-snipe.el" tmp)))
+            (with-temp-file snipe-stub
+              (insert "(defvar evil-snipe-disabled-modes nil)\n"
+                      "(provide 'evil-snipe)\n"))
+            (let* ((script
+                    (prin1-to-string
+                     `(progn
+                        (defvar orgwise-test-evil-states nil)
+                        (defvar orgwise-test-evil-keys nil)
+                        (defvar orgwise-test-evil-normal-modes nil)
+                        (defvar orgwise-test-evil-insert-calls nil)
+                        (defvar orgwise-test-snipe-disabled nil)
+                        (defvar orgwise-test-snipe-override-disabled nil)
+                        (defvar-local evil-snipe-local-mode nil)
+                        (defvar-local evil-snipe-override-local-mode nil)
+                        (defmacro evil-define-key (&rest _args)
+                          (error "evil-define-key macro must not be called"))
+                        (defun evil-set-initial-state (mode state)
+                          (push (cons mode state) orgwise-test-evil-states))
+                        (defun evil-define-key* (state keymap &rest bindings)
+                          (push (list state keymap bindings) orgwise-test-evil-keys))
+                        (defun evil-snipe-local-mode (&optional arg)
+                          (setq evil-snipe-local-mode (and arg (> arg 0)))
+                          (when (eql arg -1)
+                            (push major-mode orgwise-test-snipe-disabled)))
+                        (defun evil-snipe-override-local-mode (&optional arg)
+                          (setq evil-snipe-override-local-mode (and arg (> arg 0)))
+                          (when (eql arg -1)
+                            (push major-mode orgwise-test-snipe-override-disabled)))
+                        (defun evil-normal-state (&optional _arg)
+                          (push major-mode orgwise-test-evil-normal-modes)
+                          (setq evil-snipe-local-mode t
+                                evil-snipe-override-local-mode t))
+                        (defun evil-insert-state (&optional _arg)
+                          (push (list major-mode (point) (point-max) (buffer-string))
+                                orgwise-test-evil-insert-calls))
+                        (require 'evil-snipe)
+                        (require 'orgwise)
+                        (dolist (mode ',read-only-modes)
+                          (unless (memq mode evil-snipe-disabled-modes)
+                            (error "Mode %S missing from pre-loaded evil-snipe-disabled-modes: %S"
+                                   mode evil-snipe-disabled-modes)))
+                        (dolist (mode ',read-only-modes)
+                          (with-temp-buffer
+                            (funcall mode)
+                            (when evil-snipe-local-mode
+                              (error "evil-snipe-local-mode still active in %S" mode))
+                            (when evil-snipe-override-local-mode
+                              (error "evil-snipe-override-local-mode still active in %S" mode))))
+                        (dolist (mode ',read-only-modes)
+                          (unless (memq mode orgwise-test-snipe-disabled)
+                            (error "evil-snipe-local-mode not turned off for %S" mode))
+                          (unless (memq mode orgwise-test-snipe-override-disabled)
+                            (error "evil-snipe-override-local-mode not turned off for %S" mode)))
+                        (let ((review-entry
+                               (cl-find orgwise-review-mode-map orgwise-test-evil-keys
+                                        :key #'cadr :test #'eq))
+                              (digest-entry
+                               (cl-find orgwise-digest-mode-map orgwise-test-evil-keys
+                                        :key #'cadr :test #'eq))
+                              (browse-entry
+                               (cl-find orgwise-browse-mode-map orgwise-test-evil-keys
+                                        :key #'cadr :test #'eq))
+                              (stats-entry
+                               (cl-find orgwise-stats-mode-map orgwise-test-evil-keys
+                                        :key #'cadr :test #'eq))
+                              (missing-entry
+                               (cl-find orgwise-missing-mode-map orgwise-test-evil-keys
+                                        :key #'cadr :test #'eq))
+                              (sources-entry
+                               (cl-find orgwise-sources-mode-map orgwise-test-evil-keys
+                                        :key #'cadr :test #'eq))
+                              (source-view-entry
+                               (cl-find orgwise-source-view-mode-map orgwise-test-evil-keys
+                                        :key #'cadr :test #'eq))
+                              (note-entry
+                               (cl-find orgwise-note-edit-mode-map orgwise-test-evil-keys
+                                        :key #'cadr :test #'eq)))
+                          (unless (and (eq (alist-get 'orgwise-review-mode orgwise-test-evil-states) 'normal)
+                                       (eq (alist-get 'orgwise-digest-mode orgwise-test-evil-states) 'normal)
+                                       (eq (alist-get 'orgwise-browse-mode orgwise-test-evil-states) 'normal)
+                                       (eq (alist-get 'orgwise-stats-mode orgwise-test-evil-states) 'normal)
+                                       (eq (alist-get 'orgwise-missing-mode orgwise-test-evil-states) 'normal)
+                                       (eq (alist-get 'orgwise-sources-mode orgwise-test-evil-states) 'normal)
+                                       (eq (alist-get 'orgwise-source-view-mode orgwise-test-evil-states) 'normal)
+                                       (eq (alist-get 'orgwise-note-edit-mode orgwise-test-evil-states) 'insert))
+                            (error "Missing evil-set-initial-state: %S" orgwise-test-evil-states))
+                          (when (memq 'orgwise-note-edit-mode evil-snipe-disabled-modes)
+                            (error "orgwise-note-edit-mode must not be in evil-snipe-disabled-modes"))
+                          (unless (and review-entry digest-entry browse-entry stats-entry missing-entry
+                                       sources-entry source-view-entry note-entry)
+                            (error "Missing evil-define-key* entries: review=%S digest=%S browse=%S stats=%S missing=%S sources=%S source-view=%S note=%S"
+                                   (and review-entry t) (and digest-entry t) (and browse-entry t) (and stats-entry t)
+                                   (and missing-entry t) (and sources-entry t) (and source-view-entry t) (and note-entry t)))
+                          (let ((note-bindings (nth 2 note-entry)))
+                            (unless (and (eq (car note-entry) 'normal)
+                                         (eq (plist-get note-bindings "ZZ" #'equal) #'orgwise-note-edit-commit)
+                                         (eq (plist-get note-bindings "ZQ" #'equal) #'orgwise-note-edit-cancel))
+                              (error "Unexpected note-edit Evil bindings: %S" note-entry)))
+                          (unless (and (eq (lookup-key orgwise-note-edit-mode-map (kbd "C-c C-c"))
+                                           #'orgwise-note-edit-commit)
+                                       (eq (lookup-key orgwise-note-edit-mode-map (kbd "C-c C-k"))
+                                           #'orgwise-note-edit-cancel))
+                            (error "Missing vanilla C-c C-c / C-c C-k bindings in orgwise-note-edit-mode-map"))
+                          (unless (and (memq 'orgwise-review-mode orgwise-test-evil-normal-modes)
+                                       (memq 'orgwise-digest-mode orgwise-test-evil-normal-modes)
+                                       (memq 'orgwise-browse-mode orgwise-test-evil-normal-modes)
+                                       (memq 'orgwise-stats-mode orgwise-test-evil-normal-modes)
+                                       (memq 'orgwise-missing-mode orgwise-test-evil-normal-modes)
+                                       (memq 'orgwise-sources-mode orgwise-test-evil-normal-modes)
+                                       (memq 'orgwise-source-view-mode orgwise-test-evil-normal-modes))
+                            (error "Missing evil-normal-state calls: %S" orgwise-test-evil-normal-modes)))
                         (with-temp-buffer
-                          (funcall mode)))
-                      (let ((review-entry
-                             (cl-find orgwise-review-mode-map orgwise-test-evil-keys
-                                      :key #'cadr :test #'eq))
-                            (digest-entry
-                             (cl-find orgwise-digest-mode-map orgwise-test-evil-keys
-                                      :key #'cadr :test #'eq))
-                            (browse-entry
-                             (cl-find orgwise-browse-mode-map orgwise-test-evil-keys
-                                      :key #'cadr :test #'eq))
-                            (stats-entry
-                             (cl-find orgwise-stats-mode-map orgwise-test-evil-keys
-                                      :key #'cadr :test #'eq))
-                            (missing-entry
-                             (cl-find orgwise-missing-mode-map orgwise-test-evil-keys
-                                      :key #'cadr :test #'eq))
-                            (sources-entry
-                             (cl-find orgwise-sources-mode-map orgwise-test-evil-keys
-                                      :key #'cadr :test #'eq))
-                            (source-view-entry
-                             (cl-find orgwise-source-view-mode-map orgwise-test-evil-keys
-                                      :key #'cadr :test #'eq)))
-                        (unless (and (eq (alist-get 'orgwise-review-mode orgwise-test-evil-states) 'normal)
-                                     (eq (alist-get 'orgwise-digest-mode orgwise-test-evil-states) 'normal)
-                                     (eq (alist-get 'orgwise-browse-mode orgwise-test-evil-states) 'normal)
-                                     (eq (alist-get 'orgwise-stats-mode orgwise-test-evil-states) 'normal)
-                                     (eq (alist-get 'orgwise-missing-mode orgwise-test-evil-states) 'normal)
-                                     (eq (alist-get 'orgwise-sources-mode orgwise-test-evil-states) 'normal)
-                                     (eq (alist-get 'orgwise-source-view-mode orgwise-test-evil-states) 'normal))
-                          (error "Missing evil-set-initial-state: %S" orgwise-test-evil-states))
-                        (unless (and review-entry digest-entry browse-entry stats-entry missing-entry
-                                     sources-entry source-view-entry)
-                          (error "Missing evil-define-key* entries: review=%S digest=%S browse=%S stats=%S missing=%S sources=%S source-view=%S"
-                                 (and review-entry t) (and digest-entry t) (and browse-entry t) (and stats-entry t)
-                                 (and missing-entry t) (and sources-entry t) (and source-view-entry t)))
-                        (unless (and (memq 'orgwise-review-mode orgwise-test-evil-normal-modes)
-                                     (memq 'orgwise-digest-mode orgwise-test-evil-normal-modes)
-                                     (memq 'orgwise-browse-mode orgwise-test-evil-normal-modes)
-                                     (memq 'orgwise-stats-mode orgwise-test-evil-normal-modes)
-                                     (memq 'orgwise-missing-mode orgwise-test-evil-normal-modes)
-                                     (memq 'orgwise-sources-mode orgwise-test-evil-normal-modes)
-                                     (memq 'orgwise-source-view-mode orgwise-test-evil-normal-modes))
-                          (error "Missing evil-normal-state calls: %S" orgwise-test-evil-normal-modes))))))
-                 (output-buf (generate-new-buffer " *orgwise-elc-test*"))
-                 (status nil))
-            (unwind-protect
-                (progn
-                  (setq status (call-process emacs nil output-buf nil
-                                             "-Q" "--batch" "-L" tmp
-                                             "--eval" script))
-                  (unless (= status 0)
-                    (ert-fail (format "Byte-compiled Evil subprocess failed (%d):\n%s"
-                                      status
-                                      (with-current-buffer output-buf (buffer-string))))))
-              (kill-buffer output-buf))))
+                          (org-mode)
+                          (insert "[[hl:yellow][Quoted text]][fn:: Existing note]")
+                          (goto-char 5)
+                          (let ((note-buf (orgwise-annotate-highlight)))
+                            (unwind-protect
+                                (let ((call (car orgwise-test-evil-insert-calls)))
+                                  (unless (and call
+                                               (eq (nth 0 call) 'orgwise-note-edit-mode)
+                                               (= (nth 1 call) (nth 2 call))
+                                               (= (nth 1 call) (1+ (length "Existing note")))
+                                               (equal (nth 3 call) "Existing note"))
+                                    (error "Unexpected evil-insert-state call on note editor open: %S"
+                                           orgwise-test-evil-insert-calls)))
+                              (when (buffer-live-p note-buf)
+                                (with-current-buffer note-buf
+                                  (orgwise-note-edit-cancel)))))))))
+                   (after-load-script
+                    (prin1-to-string
+                     `(progn
+                        (require 'orgwise)
+                        (require 'evil-snipe)
+                        (dolist (mode ',read-only-modes)
+                          (unless (memq mode evil-snipe-disabled-modes)
+                            (error "Mode %S missing after late evil-snipe load: %S"
+                                   mode evil-snipe-disabled-modes))))))
+                   (output-buf (generate-new-buffer " *orgwise-elc-test*"))
+                   (status nil))
+              (unwind-protect
+                  (progn
+                    (setq status (call-process emacs nil output-buf nil
+                                               "-Q" "--batch" "-L" tmp
+                                               "--eval" script))
+                    (unless (= status 0)
+                      (ert-fail (format "Byte-compiled Evil subprocess failed (%d):\n%s"
+                                        status
+                                        (with-current-buffer output-buf (buffer-string)))))
+                    (with-current-buffer output-buf (erase-buffer))
+                    (setq status (call-process emacs nil output-buf nil
+                                               "-Q" "--batch" "-L" tmp
+                                               "--eval" after-load-script))
+                    (unless (= status 0)
+                      (ert-fail (format "Byte-compiled late evil-snipe subprocess failed (%d):\n%s"
+                                        status
+                                        (with-current-buffer output-buf (buffer-string))))))
+                (kill-buffer output-buf)))))
       (delete-directory tmp t))))
 
 (ert-deftest orgwise-fallback-hl-link-registration ()
