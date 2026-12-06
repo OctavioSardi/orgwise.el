@@ -3500,6 +3500,320 @@
             (with-current-buffer moc-buf (set-buffer-modified-p nil))
             (kill-buffer moc-buf)))))))
 
+(ert-deftest orgwise-rematch-alias-survives-cache-rebuild ()
+  (orgwise-with-temp-home
+    (let* ((orgwise-host-id "workstation")
+           (orgwise-now-function (lambda () (encode-time 0 0 12 10 5 2026 t)))
+           (file (orgwise-test-write
+                  "essay.org"
+                  (concat "* Essay\n\n"
+                          "[[hl:green][Deliberate practice builds lasting mastery over time.]]\n\n"
+                          "[[hl:blue][Simple systems outlast complex architectures.]]\n")))
+           (_ (orgwise-index t))
+           (h1 (orgwise-test-find "Deliberate practice builds lasting mastery over time."))
+           (h2 (orgwise-test-find "Simple systems outlast complex architectures."))
+           (id1 (plist-get h1 :id))
+           (id2 (plist-get h2 :id))
+           (cfile (orgwise-cache-file))
+           (jfile (orgwise-host-journal-file "workstation")))
+      ;; Populate full curation state on h1 and h2.
+      (orgwise-grade id1 'good "2026-05-10")
+      (orgwise-add-tag id1 "craft")
+      (orgwise-mute id1)
+      (orgwise-journal-append 'promote :hid id1 :target "plain:craft.org")
+      (orgwise-journal-append 'hotd-pick :hid id1 :date "2026-05-10")
+      (orgwise-grade id2 'good "2026-05-10")
+      (orgwise-add-tag id2 "systems")
+      ;; 1. Fuzzy text edit on h1 + Source Key change (:URL: added to heading) affecting h2.
+      (orgwise-test-write
+       "essay.org"
+       (concat "* Essay\n:PROPERTIES:\n:URL: https://example.com/essay\n:END:\n\n"
+               "[[hl:green][Deliberate practice builds enduring mastery over time.]]\n\n"
+               "[[hl:blue][Simple systems outlast complex architectures.]]\n"))
+      (orgwise-index)
+      ;; Verify canonical IDs preserved before cache delete.
+      (should (equal (plist-get (orgwise-test-find "Deliberate practice builds enduring mastery over time.") :id)
+                     id1))
+      (should (equal (plist-get (orgwise-test-find "Simple systems outlast complex architectures.") :id)
+                     id2))
+      ;; Verify path-free alias Journal Events were persisted.
+      (let ((journal (with-temp-buffer
+                       (insert-file-contents jfile)
+                       (buffer-string))))
+        (should (string-match-p ":type alias" journal))
+        (should-not (string-match-p (regexp-quote file) journal))
+        (should-not (string-match-p (regexp-quote (car orgwise-directories)) journal)))
+      ;; Delete local cache completely and rebuild from Org files + events/*.eld.
+      (delete-file cfile)
+      (should-not (file-exists-p cfile))
+      (orgwise--reset-state)
+      (let ((rebuilt1 (orgwise-test-find "Deliberate practice builds enduring mastery over time."))
+            (rebuilt2 (orgwise-test-find "Simple systems outlast complex architectures.")))
+        (should rebuilt1)
+        (should (equal (plist-get rebuilt1 :id) id1))
+        (should (= (plist-get rebuilt1 :repetitions) 1))
+        (should (= (plist-get rebuilt1 :interval) 1))
+        (should (equal (plist-get rebuilt1 :due) "2026-05-11"))
+        (should (equal (plist-get rebuilt1 :last-review) "2026-05-10"))
+        (should (member "craft" (plist-get rebuilt1 :review-tags)))
+        (should (plist-get rebuilt1 :muted))
+        (should (member "plain:craft.org" (plist-get rebuilt1 :promoted-to)))
+        (should (= (plist-get rebuilt1 :hotd-count) 1))
+        (should rebuilt2)
+        (should (equal (plist-get rebuilt2 :id) id2))
+        (should (= (plist-get rebuilt2 :repetitions) 1))
+        (should (member "systems" (plist-get rebuilt2 :review-tags)))))))
+
+(ert-deftest orgwise-hids-rematch-alias-survives-cache-rebuild ()
+  (orgwise-with-temp-home
+    (let* ((orgwise-host-id "workstation")
+           (orgwise-inject-ids t)
+           (orgwise-now-function (lambda () (encode-time 0 0 12 10 5 2026 t)))
+           (file (orgwise-test-write
+                  "stamped.org"
+                  "* Notes\n\n[[hl:aqua][Original phrasing before complete rewrite.]]\n"))
+           (_ (orgwise-index t))
+           (id (plist-get (orgwise-test-find "Original phrasing before complete rewrite.") :id))
+           (cfile (orgwise-cache-file))
+           (jfile (orgwise-host-journal-file "workstation")))
+      (orgwise-grade id 'good "2026-05-10")
+      (orgwise-add-tag id "rewritten")
+      ;; Rewrite text completely while keeping ORGWISE_HIDS stamped in heading.
+      (with-temp-file file
+        (insert-file-contents file)
+        (goto-char (point-min))
+        (search-forward "Original phrasing before complete rewrite.")
+        (replace-match "Totally unrelated wording after major edit."))
+      (orgwise-index)
+      (should (equal (plist-get (orgwise-test-find "Totally unrelated wording after major edit.") :id)
+                     id))
+      (let ((journal (with-temp-buffer
+                       (insert-file-contents jfile)
+                       (buffer-string))))
+        (should (string-match-p ":type alias" journal))
+        (should-not (string-match-p (regexp-quote file) journal)))
+      ;; Now even strip ORGWISE_HIDS and delete the local cache to prove the
+      ;; alias Journal Event alone preserves identity on rebuild.
+      (orgwise-test-write
+       "stamped.org"
+       "* Notes\n\n[[hl:aqua][Totally unrelated wording after major edit.]]\n")
+      (delete-file cfile)
+      (orgwise--reset-state)
+      (let ((rebuilt (orgwise-test-find "Totally unrelated wording after major edit.")))
+        (should rebuilt)
+        (should (equal (plist-get rebuilt :id) id))
+        (should (= (plist-get rebuilt :repetitions) 1))
+        (should (member "rewritten" (plist-get rebuilt :review-tags)))))))
+
+(ert-deftest orgwise-multi-host-alias-converges-journal-first ()
+  (orgwise-with-temp-home
+    (let ((orgwise-now-function (lambda () (encode-time 0 0 12 10 5 2026 t)))
+          id-orig)
+      ;; Host A indexes, curates, then edits text + adds URL.
+      (let ((orgwise-host-id "host-a"))
+        (orgwise-test-write
+         "article.org"
+         "* Article\n\n[[hl:green][Deep focus requires protecting long uninterrupted blocks.]]\n")
+        (orgwise-index t)
+        (setq id-orig (plist-get (orgwise-test-find "Deep focus requires protecting long uninterrupted blocks.") :id))
+        (orgwise-grade id-orig 'good "2026-05-10")
+        (orgwise-add-tag id-orig "from_a")
+        (orgwise-journal-append 'promote :hid id-orig :target "plain:focus-a.org")
+        (orgwise-test-write
+         "article.org"
+         (concat "* Article\n:PROPERTIES:\n:URL: https://example.com/focus\n:END:\n\n"
+                 "[[hl:green][Deep focus requires protecting long unbroken blocks.]]\n"))
+        (orgwise-index))
+      ;; Host B starts with both the edited Org file and events/host-a.eld present.
+      (let ((orgwise-host-id "host-b"))
+        (orgwise--reset-state)
+        (let ((hl (orgwise-test-find "Deep focus requires protecting long unbroken blocks.")))
+          (should hl)
+          (should (equal (plist-get hl :id) id-orig))
+          (should (= (plist-get hl :repetitions) 1))
+          (should (equal (plist-get hl :due) "2026-05-11"))
+          (should (member "from_a" (plist-get hl :review-tags)))
+          (should (member "plain:focus-a.org" (plist-get hl :promoted-to))))))))
+
+(ert-deftest orgwise-multi-host-alias-converges-org-first ()
+  (orgwise-with-temp-home
+    (let (id-orig host-a-journal staged-journal new-hash-id)
+      ;; Host A indexes, curates on May 10, then edits text + Source Key.
+      (let ((orgwise-host-id "host-a")
+            (orgwise-now-function (lambda () (encode-time 0 0 10 10 5 2026 t))))
+        (orgwise-test-write
+         "article.org"
+         "* Article\n\n[[hl:green][Deep focus requires protecting long uninterrupted blocks.]]\n")
+        (orgwise-index t)
+        (setq id-orig (plist-get (orgwise-test-find "Deep focus requires protecting long uninterrupted blocks.") :id))
+        (orgwise-grade id-orig 'good "2026-05-10")
+        (orgwise-add-tag id-orig "from_a")
+        (orgwise-journal-append 'promote :hid id-orig :target "plain:focus-a.org")
+        (orgwise-test-write
+         "article.org"
+         (concat "* Article\n:PROPERTIES:\n:URL: https://example.com/focus\n:END:\n\n"
+                 "[[hl:green][Deep focus requires protecting long unbroken blocks.]]\n"))
+        (orgwise-index)
+        (setq host-a-journal (orgwise-host-journal-file "host-a")))
+      ;; Simulate Org-first: hide host-a's journal before Host B indexes the edited file.
+      (setq staged-journal (expand-file-name "host-a.eld.staged" (orgwise-store-directory)))
+      (rename-file host-a-journal staged-journal t)
+      (let ((orgwise-host-id "host-b")
+            (orgwise-now-function (lambda () (encode-time 0 0 10 11 5 2026 t))))
+        (orgwise--reset-state)
+        (orgwise-index t)
+        (setq new-hash-id (plist-get (orgwise-test-find "Deep focus requires protecting long unbroken blocks.") :id))
+        (should-not (equal new-hash-id id-orig))
+        ;; Host B curates locally under the new content hash before host-a's journal arrives.
+        (orgwise-grade new-hash-id 'good "2026-05-11")
+        (orgwise-add-tag new-hash-id "from_b")
+        (orgwise-journal-append 'promote :hid new-hash-id :target "plain:focus-b.org")
+        (orgwise-journal-append 'hotd-pick :hid new-hash-id :date "2026-05-11"))
+      ;; Now host-a's journal arrives on Host B.
+      (rename-file staged-journal host-a-journal t)
+      (let ((orgwise-host-id "host-b")
+            (orgwise-now-function (lambda () (encode-time 0 0 12 11 5 2026 t))))
+        (orgwise--reset-state)
+        (let* ((all (orgwise-highlights :include-missing t :include-muted t))
+               (hl (orgwise-test-find "Deep focus requires protecting long unbroken blocks.")))
+          (should (= (length all) 1))
+          (should hl)
+          (should (equal (plist-get hl :id) id-orig))
+          (should (= (plist-get hl :repetitions) 2))
+          (should (= (plist-get hl :interval) 6))
+          (should (equal (plist-get hl :due) "2026-05-17"))
+          (should (member "from_a" (plist-get hl :review-tags)))
+          (should (member "from_b" (plist-get hl :review-tags)))
+          (should (member "plain:focus-a.org" (plist-get hl :promoted-to)))
+          (should (member "plain:focus-b.org" (plist-get hl :promoted-to)))
+          (should (= (plist-get hl :hotd-count) 1))
+          (should (equal (plist-get (orgwise-hotd "2026-05-11") :id) id-orig)))))))
+
+(ert-deftest orgwise-relink-chain-forwards-concurrent-events-and-merges-schedule ()
+  (orgwise-with-temp-home
+    (let (id1 id2 id3)
+      ;; Host A creates id1 -> rewrite -> id2 (relink) -> rewrite -> id3 (relink).
+      (let ((orgwise-host-id "host-a")
+            (orgwise-now-function (lambda () (encode-time 0 0 10 1 5 2026 t))))
+        (orgwise-test-write "chain.org" "* Chain\n\n[[hl:yellow][First version alpha omega zeta.]]\n")
+        (orgwise-index t)
+        (setq id1 (plist-get (orgwise-test-find "First version alpha omega zeta.") :id))
+        (orgwise-grade id1 'good "2026-05-01")
+        (orgwise-add-tag id1 "v1")
+        (orgwise-journal-append 'promote :hid id1 :target "plain:p1.org"))
+      (let ((orgwise-host-id "host-a")
+            (orgwise-now-function (lambda () (encode-time 0 0 10 2 5 2026 t))))
+        (orgwise-test-write "chain.org" "* Chain\n\n[[hl:yellow][Completely different second wording about cooking.]]\n")
+        (orgwise-index)
+        (setq id2 (plist-get (orgwise-test-find "Completely different second wording about cooking.") :id))
+        (should-not (equal id1 id2))
+        (orgwise-relink id1 id2))
+      (let ((orgwise-host-id "host-a")
+            (orgwise-now-function (lambda () (encode-time 0 0 10 3 5 2026 t))))
+        (orgwise-test-write "chain.org" "* Chain\n\n[[hl:yellow][Third unrelated sentence about orbital mechanics.]]\n")
+        (orgwise-index)
+        (setq id3 (plist-get (orgwise-test-find "Third unrelated sentence about orbital mechanics.") :id))
+        (should-not (equal id2 id3))
+        (orgwise-relink id2 id3))
+      ;; Host B concurrently emits events targeting old IDs id1 and id2 after relinks.
+      (let ((orgwise-host-id "host-b")
+            (orgwise-now-function (lambda () (encode-time 0 0 10 4 5 2026 t))))
+        (orgwise-journal-append 'grade :hid id1 :grade 'good :date "2026-05-04")
+        (orgwise-journal-append 'tag-add :hid id1 :tag "late_tag")
+        (orgwise-journal-append 'tag-remove :hid id1 :tag "v1")
+        (orgwise-journal-append 'mute :hid id1)
+        (orgwise-journal-append 'unmute :hid id2)
+        (orgwise-journal-append 'promote :hid id1 :target "plain:late.org")
+        (orgwise-journal-append 'hotd-pick :hid id1 :date "2026-05-04"))
+      ;; Replay cleanly from disk and verify every event landed on id3.
+      (let ((orgwise-host-id "host-a")
+            (orgwise-now-function (lambda () (encode-time 0 0 12 4 5 2026 t))))
+        (orgwise--reset-state)
+        (let ((target (orgwise-test-find "Third unrelated sentence about orbital mechanics.")))
+          (should target)
+          (should (equal (plist-get target :id) id3))
+          (should (= (plist-get target :repetitions) 2))
+          (should (= (plist-get target :interval) 6))
+          (should (equal (plist-get target :due) "2026-05-10"))
+          (should (equal (plist-get target :review-tags) '("late_tag")))
+          (should-not (plist-get target :muted))
+          (should (member "plain:p1.org" (plist-get target :promoted-to)))
+          (should (member "plain:late.org" (plist-get target :promoted-to)))
+          (should (= (plist-get target :hotd-count) 1))
+          (should (equal (plist-get (orgwise-hotd "2026-05-04") :id) id3)))))))
+
+(ert-deftest orgwise-relink-preserves-reviewed-target-schedule ()
+  (orgwise-with-temp-home
+    (let ((orgwise-host-id "host-a")
+          (orgwise-now-function (lambda () (encode-time 0 0 12 5 5 2026 t)))
+          old-id new-id)
+      (orgwise-test-write "merge.org" "* Merge\n\n[[hl:yellow][Original unreviewed sentence about gardens.]]\n")
+      (orgwise-index t)
+      (setq old-id (plist-get (orgwise-test-find "Original unreviewed sentence about gardens.") :id))
+      ;; Only tag old-id (never graded).
+      (orgwise-add-tag old-id "from_old")
+      ;; Replace with completely new text and grade the new highlight.
+      (orgwise-test-write "merge.org" "* Merge\n\n[[hl:yellow][Totally different reviewed sentence about glaciers.]]\n")
+      (orgwise-index)
+      (setq new-id (plist-get (orgwise-test-find "Totally different reviewed sentence about glaciers.") :id))
+      (orgwise-grade new-id 'good "2026-05-05")
+      (orgwise-add-tag new-id "from_new")
+      ;; Relinking unreviewed old-id onto reviewed new-id must NOT wipe new-id's schedule.
+      (orgwise-relink old-id new-id)
+      (orgwise--reset-state)
+      (let ((target (orgwise-test-find "Totally different reviewed sentence about glaciers.")))
+        (should (equal (plist-get target :id) new-id))
+        (should (= (plist-get target :repetitions) 1))
+        (should (= (plist-get target :interval) 1))
+        (should (equal (plist-get target :last-review) "2026-05-05"))
+        (should (equal (plist-get target :due) "2026-05-06"))
+        (should (member "from_old" (plist-get target :review-tags)))
+        (should (member "from_new" (plist-get target :review-tags)))))))
+
+(ert-deftest orgwise-replay-preserves-first-seen-due-date-for-unreviewed ()
+  (orgwise-with-temp-home
+    (let (id1 id2 id3 ev-grade)
+      ;; Index three highlights on May 1.
+      (let ((orgwise-host-id "host-a")
+            (orgwise-now-function (lambda () (encode-time 0 0 12 1 5 2026 t))))
+        (orgwise-test-write
+         "seen.org"
+         (concat "* Notes\n\n"
+                 "[[hl:yellow][Unreviewed untouched highlight.]]\n\n"
+                 "[[hl:green][Unreviewed tagged highlight.]]\n\n"
+                 "[[hl:blue][Graded then undone highlight.]]\n"))
+        (orgwise-index t)
+        (setq id1 (plist-get (orgwise-test-find "Unreviewed untouched highlight.") :id)
+              id2 (plist-get (orgwise-test-find "Unreviewed tagged highlight.") :id)
+              id3 (plist-get (orgwise-test-find "Graded then undone highlight.") :id)))
+      ;; On May 15: tag id2, grade id3 then undo that grade.
+      (let ((orgwise-host-id "host-a")
+            (orgwise-now-function (lambda () (encode-time 0 0 12 15 5 2026 t))))
+        (orgwise-add-tag id2 "later")
+        (setq ev-grade (orgwise-journal-append 'grade :hid id3 :grade 'good :date "2026-05-15"))
+        (orgwise-undo (plist-get ev-grade :id)))
+      ;; On May 20: another host appends an unrelated event, triggering replay on host-a.
+      (let ((orgwise-host-id "host-b")
+            (orgwise-now-function (lambda () (encode-time 0 0 12 20 5 2026 t))))
+        (orgwise-tune 'color "yellow" 'more))
+      (let ((orgwise-host-id "host-a")
+            (orgwise-now-function (lambda () (encode-time 0 0 12 20 5 2026 t))))
+        (orgwise--reset-state)
+        (let ((h1 (orgwise-test-find "Unreviewed untouched highlight."))
+              (h2 (orgwise-test-find "Unreviewed tagged highlight."))
+              (h3 (orgwise-test-find "Graded then undone highlight.")))
+          (should (equal (plist-get h1 :first-seen) "2026-05-01"))
+          (should (equal (plist-get h1 :due) "2026-05-01"))
+          (should (equal (plist-get h2 :first-seen) "2026-05-01"))
+          (should (equal (plist-get h2 :due) "2026-05-01"))
+          (should (equal (plist-get h3 :first-seen) "2026-05-01"))
+          (should (equal (plist-get h3 :due) "2026-05-01"))
+          (let ((due-may-1 (mapcar (lambda (h) (plist-get h :id))
+                                   (orgwise-due "2026-05-01"))))
+            (should (member id1 due-may-1))
+            (should (member id2 due-may-1))
+            (should (member id3 due-may-1))))))))
+
 (ert-deftest orgwise-review-toggle-view-caps-at-digest-limit ()
   (orgwise-with-temp-home
     (orgwise-test-write
