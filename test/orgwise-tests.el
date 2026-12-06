@@ -796,84 +796,171 @@
                         "-f" "batch-byte-compile"
                         (mapcar (lambda (f) (expand-file-name f tmp)) files))))
             (should (= compile-status 0)))
-          (let* ((script
-                  (prin1-to-string
-                   '(progn
-                      (defvar orgwise-test-evil-states nil)
-                      (defvar orgwise-test-evil-keys nil)
-                      (defvar orgwise-test-evil-normal-modes nil)
-                      (defmacro evil-define-key (&rest _args)
-                        (error "evil-define-key macro must not be called"))
-                      (defun evil-set-initial-state (mode state)
-                        (push (cons mode state) orgwise-test-evil-states))
-                      (defun evil-define-key* (state keymap &rest bindings)
-                        (push (list state keymap bindings) orgwise-test-evil-keys))
-                      (defun evil-normal-state (&optional _arg)
-                        (push major-mode orgwise-test-evil-normal-modes))
-                      (require 'orgwise)
-                      (dolist (mode '(orgwise-review-mode
-                                      orgwise-digest-mode
-                                      orgwise-browse-mode
-                                      orgwise-stats-mode
-                                      orgwise-missing-mode
-                                      orgwise-sources-mode
-                                      orgwise-source-view-mode))
+          (let* ((read-only-modes '(orgwise-review-mode
+                                    orgwise-digest-mode
+                                    orgwise-browse-mode
+                                    orgwise-stats-mode
+                                    orgwise-missing-mode
+                                    orgwise-sources-mode
+                                    orgwise-source-view-mode))
+                 (snipe-stub (expand-file-name "evil-snipe.el" tmp)))
+            (with-temp-file snipe-stub
+              (insert "(defvar evil-snipe-disabled-modes nil)\n"
+                      "(provide 'evil-snipe)\n"))
+            (let* ((script
+                    (prin1-to-string
+                     `(progn
+                        (defvar orgwise-test-evil-states nil)
+                        (defvar orgwise-test-evil-keys nil)
+                        (defvar orgwise-test-evil-normal-modes nil)
+                        (defvar orgwise-test-evil-insert-calls nil)
+                        (defvar orgwise-test-snipe-disabled nil)
+                        (defvar orgwise-test-snipe-override-disabled nil)
+                        (defvar-local evil-snipe-local-mode nil)
+                        (defvar-local evil-snipe-override-local-mode nil)
+                        (defmacro evil-define-key (&rest _args)
+                          (error "evil-define-key macro must not be called"))
+                        (defun evil-set-initial-state (mode state)
+                          (push (cons mode state) orgwise-test-evil-states))
+                        (defun evil-define-key* (state keymap &rest bindings)
+                          (push (list state keymap bindings) orgwise-test-evil-keys))
+                        (defun evil-snipe-local-mode (&optional arg)
+                          (setq evil-snipe-local-mode (and arg (> arg 0)))
+                          (when (eql arg -1)
+                            (push major-mode orgwise-test-snipe-disabled)))
+                        (defun evil-snipe-override-local-mode (&optional arg)
+                          (setq evil-snipe-override-local-mode (and arg (> arg 0)))
+                          (when (eql arg -1)
+                            (push major-mode orgwise-test-snipe-override-disabled)))
+                        (defun evil-normal-state (&optional _arg)
+                          (push major-mode orgwise-test-evil-normal-modes)
+                          (setq evil-snipe-local-mode t
+                                evil-snipe-override-local-mode t))
+                        (defun evil-insert-state (&optional _arg)
+                          (push (list major-mode (point) (point-max) (buffer-string))
+                                orgwise-test-evil-insert-calls))
+                        (require 'evil-snipe)
+                        (require 'orgwise)
+                        (dolist (mode ',read-only-modes)
+                          (unless (memq mode evil-snipe-disabled-modes)
+                            (error "Mode %S missing from pre-loaded evil-snipe-disabled-modes: %S"
+                                   mode evil-snipe-disabled-modes)))
+                        (dolist (mode ',read-only-modes)
+                          (with-temp-buffer
+                            (funcall mode)
+                            (when evil-snipe-local-mode
+                              (error "evil-snipe-local-mode still active in %S" mode))
+                            (when evil-snipe-override-local-mode
+                              (error "evil-snipe-override-local-mode still active in %S" mode))))
+                        (dolist (mode ',read-only-modes)
+                          (unless (memq mode orgwise-test-snipe-disabled)
+                            (error "evil-snipe-local-mode not turned off for %S" mode))
+                          (unless (memq mode orgwise-test-snipe-override-disabled)
+                            (error "evil-snipe-override-local-mode not turned off for %S" mode)))
+                        (let ((review-entry
+                               (cl-find orgwise-review-mode-map orgwise-test-evil-keys
+                                        :key #'cadr :test #'eq))
+                              (digest-entry
+                               (cl-find orgwise-digest-mode-map orgwise-test-evil-keys
+                                        :key #'cadr :test #'eq))
+                              (browse-entry
+                               (cl-find orgwise-browse-mode-map orgwise-test-evil-keys
+                                        :key #'cadr :test #'eq))
+                              (stats-entry
+                               (cl-find orgwise-stats-mode-map orgwise-test-evil-keys
+                                        :key #'cadr :test #'eq))
+                              (missing-entry
+                               (cl-find orgwise-missing-mode-map orgwise-test-evil-keys
+                                        :key #'cadr :test #'eq))
+                              (sources-entry
+                               (cl-find orgwise-sources-mode-map orgwise-test-evil-keys
+                                        :key #'cadr :test #'eq))
+                              (source-view-entry
+                               (cl-find orgwise-source-view-mode-map orgwise-test-evil-keys
+                                        :key #'cadr :test #'eq))
+                              (note-entry
+                               (cl-find orgwise-note-edit-mode-map orgwise-test-evil-keys
+                                        :key #'cadr :test #'eq)))
+                          (unless (and (eq (alist-get 'orgwise-review-mode orgwise-test-evil-states) 'normal)
+                                       (eq (alist-get 'orgwise-digest-mode orgwise-test-evil-states) 'normal)
+                                       (eq (alist-get 'orgwise-browse-mode orgwise-test-evil-states) 'normal)
+                                       (eq (alist-get 'orgwise-stats-mode orgwise-test-evil-states) 'normal)
+                                       (eq (alist-get 'orgwise-missing-mode orgwise-test-evil-states) 'normal)
+                                       (eq (alist-get 'orgwise-sources-mode orgwise-test-evil-states) 'normal)
+                                       (eq (alist-get 'orgwise-source-view-mode orgwise-test-evil-states) 'normal)
+                                       (eq (alist-get 'orgwise-note-edit-mode orgwise-test-evil-states) 'insert))
+                            (error "Missing evil-set-initial-state: %S" orgwise-test-evil-states))
+                          (when (memq 'orgwise-note-edit-mode evil-snipe-disabled-modes)
+                            (error "orgwise-note-edit-mode must not be in evil-snipe-disabled-modes"))
+                          (unless (and review-entry digest-entry browse-entry stats-entry missing-entry
+                                       sources-entry source-view-entry note-entry)
+                            (error "Missing evil-define-key* entries: review=%S digest=%S browse=%S stats=%S missing=%S sources=%S source-view=%S note=%S"
+                                   (and review-entry t) (and digest-entry t) (and browse-entry t) (and stats-entry t)
+                                   (and missing-entry t) (and sources-entry t) (and source-view-entry t) (and note-entry t)))
+                          (let ((note-bindings (nth 2 note-entry)))
+                            (unless (and (eq (car note-entry) 'normal)
+                                         (eq (plist-get note-bindings "ZZ" #'equal) #'orgwise-note-edit-commit)
+                                         (eq (plist-get note-bindings "ZQ" #'equal) #'orgwise-note-edit-cancel))
+                              (error "Unexpected note-edit Evil bindings: %S" note-entry)))
+                          (unless (and (eq (lookup-key orgwise-note-edit-mode-map (kbd "C-c C-c"))
+                                           #'orgwise-note-edit-commit)
+                                       (eq (lookup-key orgwise-note-edit-mode-map (kbd "C-c C-k"))
+                                           #'orgwise-note-edit-cancel))
+                            (error "Missing vanilla C-c C-c / C-c C-k bindings in orgwise-note-edit-mode-map"))
+                          (unless (and (memq 'orgwise-review-mode orgwise-test-evil-normal-modes)
+                                       (memq 'orgwise-digest-mode orgwise-test-evil-normal-modes)
+                                       (memq 'orgwise-browse-mode orgwise-test-evil-normal-modes)
+                                       (memq 'orgwise-stats-mode orgwise-test-evil-normal-modes)
+                                       (memq 'orgwise-missing-mode orgwise-test-evil-normal-modes)
+                                       (memq 'orgwise-sources-mode orgwise-test-evil-normal-modes)
+                                       (memq 'orgwise-source-view-mode orgwise-test-evil-normal-modes))
+                            (error "Missing evil-normal-state calls: %S" orgwise-test-evil-normal-modes)))
                         (with-temp-buffer
-                          (funcall mode)))
-                      (let ((review-entry
-                             (cl-find orgwise-review-mode-map orgwise-test-evil-keys
-                                      :key #'cadr :test #'eq))
-                            (digest-entry
-                             (cl-find orgwise-digest-mode-map orgwise-test-evil-keys
-                                      :key #'cadr :test #'eq))
-                            (browse-entry
-                             (cl-find orgwise-browse-mode-map orgwise-test-evil-keys
-                                      :key #'cadr :test #'eq))
-                            (stats-entry
-                             (cl-find orgwise-stats-mode-map orgwise-test-evil-keys
-                                      :key #'cadr :test #'eq))
-                            (missing-entry
-                             (cl-find orgwise-missing-mode-map orgwise-test-evil-keys
-                                      :key #'cadr :test #'eq))
-                            (sources-entry
-                             (cl-find orgwise-sources-mode-map orgwise-test-evil-keys
-                                      :key #'cadr :test #'eq))
-                            (source-view-entry
-                             (cl-find orgwise-source-view-mode-map orgwise-test-evil-keys
-                                      :key #'cadr :test #'eq)))
-                        (unless (and (eq (alist-get 'orgwise-review-mode orgwise-test-evil-states) 'normal)
-                                     (eq (alist-get 'orgwise-digest-mode orgwise-test-evil-states) 'normal)
-                                     (eq (alist-get 'orgwise-browse-mode orgwise-test-evil-states) 'normal)
-                                     (eq (alist-get 'orgwise-stats-mode orgwise-test-evil-states) 'normal)
-                                     (eq (alist-get 'orgwise-missing-mode orgwise-test-evil-states) 'normal)
-                                     (eq (alist-get 'orgwise-sources-mode orgwise-test-evil-states) 'normal)
-                                     (eq (alist-get 'orgwise-source-view-mode orgwise-test-evil-states) 'normal))
-                          (error "Missing evil-set-initial-state: %S" orgwise-test-evil-states))
-                        (unless (and review-entry digest-entry browse-entry stats-entry missing-entry
-                                     sources-entry source-view-entry)
-                          (error "Missing evil-define-key* entries: review=%S digest=%S browse=%S stats=%S missing=%S sources=%S source-view=%S"
-                                 (and review-entry t) (and digest-entry t) (and browse-entry t) (and stats-entry t)
-                                 (and missing-entry t) (and sources-entry t) (and source-view-entry t)))
-                        (unless (and (memq 'orgwise-review-mode orgwise-test-evil-normal-modes)
-                                     (memq 'orgwise-digest-mode orgwise-test-evil-normal-modes)
-                                     (memq 'orgwise-browse-mode orgwise-test-evil-normal-modes)
-                                     (memq 'orgwise-stats-mode orgwise-test-evil-normal-modes)
-                                     (memq 'orgwise-missing-mode orgwise-test-evil-normal-modes)
-                                     (memq 'orgwise-sources-mode orgwise-test-evil-normal-modes)
-                                     (memq 'orgwise-source-view-mode orgwise-test-evil-normal-modes))
-                          (error "Missing evil-normal-state calls: %S" orgwise-test-evil-normal-modes))))))
-                 (output-buf (generate-new-buffer " *orgwise-elc-test*"))
-                 (status nil))
-            (unwind-protect
-                (progn
-                  (setq status (call-process emacs nil output-buf nil
-                                             "-Q" "--batch" "-L" tmp
-                                             "--eval" script))
-                  (unless (= status 0)
-                    (ert-fail (format "Byte-compiled Evil subprocess failed (%d):\n%s"
-                                      status
-                                      (with-current-buffer output-buf (buffer-string))))))
-              (kill-buffer output-buf))))
+                          (org-mode)
+                          (insert "[[hl:yellow][Quoted text]][fn:: Existing note]")
+                          (goto-char 5)
+                          (let ((note-buf (orgwise-annotate-highlight)))
+                            (unwind-protect
+                                (let ((call (car orgwise-test-evil-insert-calls)))
+                                  (unless (and call
+                                               (eq (nth 0 call) 'orgwise-note-edit-mode)
+                                               (= (nth 1 call) (nth 2 call))
+                                               (= (nth 1 call) (1+ (length "Existing note")))
+                                               (equal (nth 3 call) "Existing note"))
+                                    (error "Unexpected evil-insert-state call on note editor open: %S"
+                                           orgwise-test-evil-insert-calls)))
+                              (when (buffer-live-p note-buf)
+                                (with-current-buffer note-buf
+                                  (orgwise-note-edit-cancel)))))))))
+                   (after-load-script
+                    (prin1-to-string
+                     `(progn
+                        (require 'orgwise)
+                        (require 'evil-snipe)
+                        (dolist (mode ',read-only-modes)
+                          (unless (memq mode evil-snipe-disabled-modes)
+                            (error "Mode %S missing after late evil-snipe load: %S"
+                                   mode evil-snipe-disabled-modes))))))
+                   (output-buf (generate-new-buffer " *orgwise-elc-test*"))
+                   (status nil))
+              (unwind-protect
+                  (progn
+                    (setq status (call-process emacs nil output-buf nil
+                                               "-Q" "--batch" "-L" tmp
+                                               "--eval" script))
+                    (unless (= status 0)
+                      (ert-fail (format "Byte-compiled Evil subprocess failed (%d):\n%s"
+                                        status
+                                        (with-current-buffer output-buf (buffer-string)))))
+                    (with-current-buffer output-buf (erase-buffer))
+                    (setq status (call-process emacs nil output-buf nil
+                                               "-Q" "--batch" "-L" tmp
+                                               "--eval" after-load-script))
+                    (unless (= status 0)
+                      (ert-fail (format "Byte-compiled late evil-snipe subprocess failed (%d):\n%s"
+                                        status
+                                        (with-current-buffer output-buf (buffer-string))))))
+                (kill-buffer output-buf)))))
       (delete-directory tmp t))))
 
 (ert-deftest orgwise-fallback-hl-link-registration ()
@@ -3160,6 +3247,205 @@
             (should (member id1 due-may-1))
             (should (member id2 due-may-1))
             (should (member id3 due-may-1))))))))
+
+(ert-deftest orgwise-review-toggle-view-caps-at-digest-limit ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "toggle-limit.org"
+     (concat "#+title: Toggle Limit\n\n"
+             "* Notes\n"
+             "[[hl:yellow][Batch item one.]]\n\n"
+             "[[hl:yellow][Batch item two.]]\n\n"
+             "[[hl:yellow][Batch item three.]]\n\n"
+             "[[hl:yellow][Batch item four.]]\n\n"
+             "[[hl:green][Batch item five.]]\n"))
+    (orgwise-index)
+    (let ((orgwise-review-style 'card)
+          (orgwise-review-limit 10)
+          (orgwise-review-new-limit 10)
+          (orgwise-digest-limit 2)
+          (ids (mapcar (lambda (text)
+                         (plist-get (orgwise-test-find text) :id))
+                       '("Batch item one." "Batch item two."
+                         "Batch item three." "Batch item four."))))
+      (unwind-protect
+          (progn
+            ;; Unscoped Single-Card Review -> Digest caps at orgwise-digest-limit.
+            (orgwise-review)
+            (let (expected-texts excluded-text)
+              (with-current-buffer "*orgwise-review*"
+                (should (= (length orgwise-review--queue) 5))
+                (setq expected-texts
+                      (mapcar (lambda (id) (plist-get (orgwise--public id) :text))
+                              (seq-take orgwise-review--queue 2))
+                      excluded-text
+                      (plist-get (orgwise--public (nth 2 orgwise-review--queue)) :text))
+                (orgwise-review-toggle-view))
+              (with-current-buffer "*orgwise-digest*"
+                (let ((text (buffer-string)))
+                  (should (string-match-p "0/2 acted" text))
+                  (dolist (item expected-texts)
+                    (should (string-match-p (regexp-quote item) text)))
+                  (should-not (string-match-p (regexp-quote excluded-text) text)))))
+            ;; Scoped without :limit or :ids -> still caps at orgwise-digest-limit.
+            (orgwise-review '(:color "yellow"))
+            (with-current-buffer "*orgwise-review*"
+              (orgwise-review-toggle-view))
+            (with-current-buffer "*orgwise-digest*"
+              (should (string-match-p "0/2 acted" (buffer-string))))
+            ;; Explicit :limit -> preserves all 4 items.
+            (orgwise-review '(:limit 4))
+            (with-current-buffer "*orgwise-review*"
+              (orgwise-review-toggle-view))
+            (with-current-buffer "*orgwise-digest*"
+              (should (string-match-p "0/4 acted" (buffer-string))))
+            ;; Explicit :ids -> preserves all 4 items.
+            (orgwise-review (list :ids ids))
+            (with-current-buffer "*orgwise-review*"
+              (orgwise-review-toggle-view))
+            (with-current-buffer "*orgwise-digest*"
+              (should (string-match-p "0/4 acted" (buffer-string)))))
+        (dolist (name '("*orgwise-digest*" "*orgwise-review*"))
+          (when-let ((buf (get-buffer name)))
+            (kill-buffer buf)))))))
+
+(ert-deftest orgwise-digest-backward-navigation-from-every-position ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "nav-digest.org"
+     (concat "#+title: Nav Digest\n\n"
+             "* Notes\n"
+             "[[hl:yellow][Nav card one.]]\n\n"
+             "[[hl:green][Nav card two.]]\n\n"
+             "[[hl:blue][Nav card three.]]\n"))
+    (orgwise-index)
+    (let ((id-1 (plist-get (orgwise-test-find "Nav card one.") :id))
+          (id-2 (plist-get (orgwise-test-find "Nav card two.") :id))
+          (id-3 (plist-get (orgwise-test-find "Nav card three.") :id)))
+      (unwind-protect
+          (progn
+            (orgwise-digest (list :ids (list id-1 id-2 id-3)))
+            (with-current-buffer "*orgwise-digest*"
+              ;; Start on card 1, step forward to card 2 and card 3.
+              (should (equal (plist-get (orgwise-highlight-at-point) :id) id-1))
+              (orgwise-digest-next-highlight)
+              (should (equal (plist-get (orgwise-highlight-at-point) :id) id-2))
+              (orgwise-digest-next-highlight)
+              (should (equal (plist-get (orgwise-highlight-at-point) :id) id-3))
+              ;; Backward from card 3 start -> card 2 -> card 1.
+              (orgwise-digest-prev-highlight)
+              (should (equal (plist-get (orgwise-highlight-at-point) :id) id-2))
+              (orgwise-digest-prev-highlight)
+              (should (equal (plist-get (orgwise-highlight-at-point) :id) id-1))
+              ;; Backward from card 1 stays on card 1.
+              (orgwise-digest-prev-highlight)
+              (should (equal (plist-get (orgwise-highlight-at-point) :id) id-1))
+              ;; Backward from middle of card 3 -> card 2 (must not skip to card 1).
+              (orgwise-digest-next-highlight)
+              (orgwise-digest-next-highlight)
+              (forward-char 15)
+              (should (equal (plist-get (orgwise-highlight-at-point) :id) id-3))
+              (orgwise-digest-prev-highlight)
+              (should (equal (plist-get (orgwise-highlight-at-point) :id) id-2))
+              ;; Backward from middle of card 2 -> card 1.
+              (forward-char 15)
+              (should (equal (plist-get (orgwise-highlight-at-point) :id) id-2))
+              (orgwise-digest-prev-highlight)
+              (should (equal (plist-get (orgwise-highlight-at-point) :id) id-1))
+              ;; Backward from point-max (end of final card) -> card 2.
+              (goto-char (point-max))
+              (orgwise-digest-prev-highlight)
+              (should (equal (plist-get (orgwise-highlight-at-point) :id) id-2))))
+        (when-let ((buf (get-buffer "*orgwise-digest*")))
+          (kill-buffer buf))))))
+
+(ert-deftest orgwise-live-context-strips-markup-preserving-paragraphs ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "clean-ctx.org"
+     (concat "#+title: Clean Context\n\n"
+             "* Chapter\n"
+             "Opening paragraph with [[hl:blue][an earlier highlight]][fn:: side note].\n\n"
+             "Middle paragraph with [[hl:yellow][the focal highlight]] [fn:: focal note] inside.\n\n"
+             "Closing paragraph with [[hl:green][a later highlight]][fn:: tail note].\n"))
+    (orgwise-index)
+    (let* ((hl (orgwise-test-find "the focal highlight"))
+           (id (plist-get hl :id))
+           (ctx (orgwise-live-context hl)))
+      (should ctx)
+      (should-not (string-match-p "\\[\\[hl:" ctx))
+      (should-not (string-match-p "\\[fn::" ctx))
+      (should (string-match-p
+               (regexp-quote
+                (concat "Opening paragraph with an earlier highlight.\n\n"
+                        "Middle paragraph with the focal highlight inside.\n\n"
+                        "Closing paragraph with a later highlight."))
+               ctx))
+      (unwind-protect
+          (progn
+            ;; Single-Card Review expanded context
+            (let ((orgwise-review-style 'card))
+              (orgwise-review (list :ids (list id))))
+            (with-current-buffer "*orgwise-review*"
+              (orgwise-review-toggle-context)
+              (let ((text (buffer-string)))
+                (should (string-match-p "Context (expanded)" text))
+                (should-not (string-match-p "\\[\\[hl:" text))
+                (should-not (string-match-p "\\[fn::" text))
+                (should (string-match-p
+                         "Opening paragraph with an earlier highlight\\.\n\nMiddle paragraph with the focal highlight inside\\.\n\nClosing paragraph with a later highlight\\."
+                         text))))
+            ;; Daily Digest expanded context
+            (orgwise-digest (list :ids (list id)))
+            (with-current-buffer "*orgwise-digest*"
+              (orgwise-digest-toggle-context)
+              (let ((text (buffer-string)))
+                (should (string-match-p "Context (expanded)" text))
+                (should-not (string-match-p "\\[\\[hl:" text))
+                (should-not (string-match-p "\\[fn::" text))
+                (should (string-match-p
+                         "Opening paragraph with an earlier highlight\\.\n\nMiddle paragraph with the focal highlight inside\\.\n\nClosing paragraph with a later highlight\\."
+                         text)))))
+        (dolist (name '("*orgwise-review*" "*orgwise-digest*"))
+          (when-let ((buf (get-buffer name)))
+            (kill-buffer buf)))))))
+
+(ert-deftest orgwise-hotd-excludes-pruned-and-never-tuned ()
+  (orgwise-with-temp-home
+    (orgwise-test-write
+     "hotd-a.org"
+     (concat "#+title: Source A\n\n"
+             "* Notes\n"
+             "[[hl:yellow][Pruned candidate.]]\n\n"
+             "[[hl:blue][Source never candidate.]]\n"))
+    (orgwise-test-write
+     "hotd-b.org"
+     (concat "#+title: Source B\n\n"
+             "* Tagged :skipme:\n"
+             "[[hl:green][Tag never candidate.]]\n\n"
+             "* Role\n"
+             "[[hl:purple][Color never candidate.]]\n\n"
+             "* Keep\n"
+             "[[hl:aqua][Eligible survivor.]]\n"))
+    (orgwise-index)
+    (let* ((hl-pruned (orgwise-test-find "Pruned candidate."))
+           (hl-source (orgwise-test-find "Source never candidate."))
+           (hl-survivor (orgwise-test-find "Eligible survivor."))
+           (skey-a (plist-get hl-source :source-key)))
+      ;; Prune one, and exclude others by Source, tag, and Colour Role.
+      (orgwise-prune (plist-get hl-pruned :id))
+      (orgwise-tune 'source skey-a 'never)
+      (orgwise-tune 'tag "skipme" 'never)
+      (orgwise-tune 'color "purple" 'never)
+      ;; Only the eligible survivor may be chosen across multiple dates.
+      (dolist (date '("2026-12-06" "2026-12-07" "2026-12-08"))
+        (let ((picked (orgwise-hotd date)))
+          (should picked)
+          (should (equal (plist-get picked :id)
+                         (plist-get hl-survivor :id)))))
+      ;; Tuning the sticky HOTD's colour to `never' invalidates the sticky pick.
+      (orgwise-tune 'color "aqua" 'never)
+      (should-not (orgwise-hotd "2026-12-08")))))
 
 (provide 'orgwise-tests)
 ;;; orgwise-tests.el ends here
